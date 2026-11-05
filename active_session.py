@@ -19,6 +19,8 @@ UUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 LOG_NAME = re.compile(r"codex-desktop-" + UUID + r"-(\d+)-t0-i\d+-(\d+)-(\d+)\.log$")
 ROUTE_FIELD = re.compile(r'\bownerRoutePath=("(?:\\.|[^"\\])*"|\S+)')
 ROUTE_LINE = re.compile(r"^(\S+) info " + re.escape(ROUTE_EVENT) + r"(.*)$")
+WINDOW_LINE = re.compile(r"^(\S+) (?:info|warning|error|debug) \[([^\]]+)\] (.*)$")
+FIELD_START = re.compile(r"(?:^|\s)([A-Za-z][A-Za-z0-9_]*)=")
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,10 @@ class Selection:
     source_log: str = ""
     loading: bool = False
     error: str = ""
+    window_id: int | None = None
+    desktop_pid: int | None = None
+    navigation_timestamp: str = ""
+    window_reason: str = ""
 
 
 def parse_route_event(line, window_id=1):
@@ -53,6 +59,67 @@ def parse_route_event(line, window_id=1):
     except (ValueError, TypeError):
         return None
     return timestamp, str(route)
+
+
+def log_fields(text):
+    """Read top-level log fields without treating quoted/JSON payloads as metadata."""
+    fields, end = {}, 0
+    decoder = json.JSONDecoder()
+    for match in FIELD_START.finditer(text):
+        if match.start() < end:
+            continue
+        start = match.end()
+        if text[start:start+1] in ('"', '{', '['):
+            try:
+                value, length = decoder.raw_decode(text[start:])
+                end = start + length
+            except ValueError:
+                # A malformed structured value is not trustworthy window evidence.
+                break
+        else:
+            end = text.find(" ", start)
+            if end < 0:
+                end = len(text)
+            value = text[start:end].strip()
+        fields[match[1]] = value
+    return fields
+
+
+def parse_window_event(line):
+    header = WINDOW_LINE.match(line)
+    if header is None or header[2] not in ("electron-message-handler", "window-manager", "browser-session-registry"):
+        return None
+    try:
+        stamp = datetime.fromisoformat(header[1].replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            return None
+        component, body = header[2], header[3]
+        fields = log_fields(body)
+        changes = {}
+        if component == "electron-message-handler" and body.startswith("IAB_LIFECYCLE received browser sidebar owner sync "):
+            window = int(fields["windowId"])
+            event = parse_route_event(line, window)
+            if event is None:
+                return None
+            changes["route"] = event[1]
+        elif component == "window-manager" and body.startswith(("window main frame finished load ", "window ready-to-show ")):
+            window = int(fields["windowId"])
+            changes.update(role=fields["appearance"], opened=True)
+        elif component == "browser-session-registry" and body.startswith("IAB_LIFECYCLE removed browser session window "):
+            window = int(fields["windowId"])
+            changes["closed"] = True
+        elif component == "electron-message-handler" and "rendererWindowAppearance" in fields:
+            window = int(fields["rendererWindowId"])
+            changes["role"] = fields["rendererWindowAppearance"]
+            if fields.get("rendererWindowFocused") == "true" and fields.get("rendererWindowVisible") == "true":
+                changes["focused"] = True
+        else:
+            return None
+        if window < 1 or ("role" in changes and not isinstance(changes["role"], str)):
+            return None
+        return window, stamp, changes
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return None
 
 
 def classify_route(route):
@@ -138,6 +205,7 @@ class RouteLog:
         self.path, self.window_id = path, window_id
         self.offset, self.pending, self.identity = 0, b"", None
         self.latest = None
+        self.windows = {}
 
     def poll(self):
         try:
@@ -146,6 +214,7 @@ class RouteLog:
                 identity = (stat.st_dev, stat.st_ino)
                 if stat.st_size < self.offset or (self.identity is not None and identity != self.identity):
                     self.offset, self.pending, self.latest = 0, b"", None
+                    self.windows = {}
                 self.identity = identity
                 stream.seek(self.offset)
                 chunk = stream.read(4 * 1024 * 1024)
@@ -156,11 +225,19 @@ class RouteLog:
                 if len(self.pending) > 2 * 1024 * 1024:
                     self.pending = b""
                 for raw in lines:
-                    if b"IAB_LIFECYCLE received browser sidebar owner sync " not in raw:
+                    if not any(marker in raw for marker in (b"owner sync ", b"rendererWindowAppearance=",
+                                                           b"[window-manager]", b"removed browser session window ")):
                         continue
-                    event = parse_route_event(raw.decode("utf-8", "replace"), self.window_id)
-                    if event is not None and (self.latest is None or event[0] >= self.latest[0]):
-                        self.latest = event
+                    event = parse_window_event(raw.decode("utf-8", "replace"))
+                    if event is None:
+                        continue
+                    window, stamp, changes = event
+                    facts = self.windows.setdefault(window, {})
+                    for key, value in changes.items():
+                        if key not in facts or stamp >= facts[key][0]:
+                            facts[key] = (stamp, value)
+                    if window == self.window_id and "route" in changes and (self.latest is None or stamp >= self.latest[0]):
+                        self.latest = (stamp, changes["route"])
                 return self.latest, self.offset < stat.st_size, ""
         except OSError as exc:
             return self.latest, False, f"导航日志读取失败：{exc.strerror or type(exc).__name__}"
@@ -263,24 +340,57 @@ class DesktopSessionFollower:
         if not self.files:
             self.state = Selection(message="等待 Codex 主窗口打开")
             return self.state
-        events, loading, errors = [], False, []
+        windows, loading, errors = {}, False, []
         for path, reader in self.files.items():
-            event, pending, error = reader.poll()
+            _, pending, error = reader.poll()
             loading |= pending
             if error:
                 errors.append(error)
-            if event:
-                events.append((event[0], event[1], str(path)))
+            # Merge timestamped facts across rotation boundaries; a late route or
+            # renderer message cannot resurrect a window with a newer close event.
+            for window, facts in reader.windows.items():
+                merged = windows.setdefault(window, {})
+                for key, (stamp, value) in facts.items():
+                    if key not in merged or stamp >= merged[key][0]:
+                        merged[key] = (stamp, (value, str(path)) if key == "route" else value)
         if errors:
-            return Selection(error="；".join(dict.fromkeys(errors)))
+            return Selection(error="；".join(dict.fromkeys(errors)), desktop_pid=self.pid)
         if loading:
-            return Selection(message="正在读取界面导航记录", loading=True)
-        if not events:
-            return Selection(message="等待当前聊天的导航记录")
-        _, route, source_log = max(events, key=lambda item: item[0])
+            return Selection(message="正在读取界面导航记录", loading=True, desktop_pid=self.pid)
+        live = {window: facts for window, facts in windows.items()
+                if "closed" not in facts or ("opened" in facts and facts["opened"][0] > facts["closed"][0])}
+        primary = {window: facts for window, facts in live.items() if facts.get("role", (None, ""))[1] == "primary"}
+        floor = datetime.min.replace(tzinfo=timezone.utc)
+        if primary:
+            focused = {window: facts for window, facts in primary.items()
+                       if "focused" in facts and facts["focused"][0] >= facts.get("opened", (floor,))[0]}
+            if focused:
+                window = max(focused, key=lambda candidate: focused[candidate]["focused"][0])
+                reason = "最近聚焦的主窗口"
+            elif self.state.desktop_pid == self.pid and self.state.window_id in primary:
+                window, reason = self.state.window_id, "保持已识别的主窗口"
+            else:
+                window = max(primary, key=lambda candidate: primary[candidate].get("opened", primary[candidate].get("route", (floor,)))[0])
+                reason = "已确认的主窗口"
+        elif self.window_id in live and "role" not in live[self.window_id]:
+            # Keep old configuration files usable when older logs lack window
+            # metadata. It never overrides an identified primary or a closed ID.
+            window, reason = self.window_id, "旧版导航记录，使用兼容窗口编号"
+        else:
+            self.state = Selection(message="等待可用的 Codex 主窗口及导航记录", desktop_pid=self.pid,
+                                   window_reason="原主窗口已关闭" if any("closed" in facts for facts in windows.values()) else "尚未识别主窗口")
+            return self.state
+        facts = live[window]
+        metadata = dict(window_id=window, desktop_pid=self.pid, window_reason=reason)
+        route_event = facts.get("route")
+        if route_event is None or route_event[0] < facts.get("opened", (floor,))[0]:
+            self.state = Selection(message="已识别主窗口，等待当前聊天的导航记录", **metadata)
+            return self.state
+        stamp, (route, source_log) = route_event
         session_id, message = classify_route(route)
         path = self.resolver.resolve(session_id) if session_id else ""
         if session_id and not path:
             message = "已跟随当前聊天，等待本地用量日志"
-        self.state = Selection(session_id, path, route, message, source_log)
+        self.state = Selection(session_id, path, route, message, source_log,
+                               navigation_timestamp=stamp.isoformat(), **metadata)
         return self.state

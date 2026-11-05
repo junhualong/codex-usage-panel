@@ -53,8 +53,11 @@ def public_report(report):
     result = {"version": VERSION, "privacy": "已省略聊天名称、会话 ID、路径和原始错误文本"}
     for key in ("watcher_running", "panel_running", "sessions_found", "navigation_logs_found"):
         result[key] = report.get(key) is True
-    for key in ("reported_at", "usage_timestamp"):
+    for key in ("reported_at", "usage_timestamp", "navigation_timestamp"):
         result[key] = safe_time(panel.get(key))
+    window = panel.get("follow_window_id")
+    result["follow_window_id"] = (window if report.get("panel_running") and panel.get("auto_follow")
+                                  and isinstance(window, int) and not isinstance(window, bool) and window > 0 else None)
     for key in ("auto_follow", "hidden", "follow_reader_alive", "usage_reader_alive", "loading"):
         result[key] = panel.get(key) is True
     result["read_error_present"] = bool(panel.get("error"))
@@ -94,6 +97,13 @@ def format_report(report):
               "说明：" + str(panel.get("state_reason") or "—"),
               "状态上报时间：" + clock_text(panel.get("reported_at")),
               "数据时间（统计记录）：" + clock_text(panel.get("usage_timestamp")), ""]
+    if panel.get("auto_follow"):
+        lines += ["实际监听窗口：" + str(panel.get("follow_window_id") or "尚未识别")
+                  + "    桌面进程：" + str(panel.get("follow_process_id") or "—"),
+                  "窗口识别依据：" + str(panel.get("follow_window_reason") or "等待窗口信息"),
+                  "最近导航记录：" + clock_text(panel.get("navigation_timestamp")), ""]
+    else:
+        lines += ["实际监听窗口：不适用（固定会话）", ""]
     for name, label in (("follow", "聊天识别"), ("usage", "用量读取")):
         health = panel.get("reader_health", {}).get(name, {})
         enabled = panel.get("auto_follow") if name == "follow" else panel.get("usage_log_available", bool(panel.get("session_id")) or not panel.get("auto_follow", True))

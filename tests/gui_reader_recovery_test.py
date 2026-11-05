@@ -1,4 +1,5 @@
 """Fault injection for reader recovery; all logs, threads and windows are isolated."""
+import gc
 import time
 import tkinter as tk
 import unittest
@@ -14,6 +15,9 @@ BASE = WORK / "reader-recovery" / uuid4().hex[:8]
 
 class ReaderRecoveryTests(unittest.TestCase):
     def setUp(self):
+        # Reclaim the previous case's destroyed Tk objects on the UI thread,
+        # before a new log-reader thread can trigger cyclic garbage collection.
+        gc.collect()
         self.base = BASE / self._testMethodName
         self.day = self.base / "sessions" / "2026" / "10" / "23"
         self.logs = self.base / "logs" / "2026" / "10" / "23"

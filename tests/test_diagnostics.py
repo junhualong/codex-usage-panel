@@ -19,6 +19,34 @@ class DiagnosticsTests(unittest.TestCase):
                           "reader_health": {"usage": {"last_success": "2026-10-31T12:00:00+08:00", "error": "secret-error"}},
                           "read_cache": {"entries": 2, "limit": 6, "hits": 3, "misses": 4}}}
 
+    def test_actual_window_and_navigation_time_are_separate_from_usage(self):
+        report = self.sample()
+        report["panel"].update(follow_window_id=4, follow_process_id=47300,
+                               follow_window_reason="最近聚焦的主窗口", navigation_timestamp="2026-11-05T06:41:31Z")
+        text = format_report(report)
+        self.assertIn("实际监听窗口：4", text)
+        self.assertIn("桌面进程：47300", text)
+        self.assertIn("最近聚焦的主窗口", text)
+        self.assertIn("最近导航记录：", text)
+        public = public_report(report)
+        self.assertEqual(public["follow_window_id"], 4)
+        self.assertEqual(public["navigation_timestamp"], "2026-11-05T06:41:31Z")
+        self.assertNotIn("secret", json.dumps(public))
+        report["panel"]["auto_follow"] = False
+        self.assertIn("实际监听窗口：不适用（固定会话）", format_report(report))
+        self.assertIsNone(public_report(report)["follow_window_id"])
+
+    def test_unknown_closed_and_invalid_window_are_not_presented_as_live(self):
+        report = self.sample()
+        self.assertIn("实际监听窗口：尚未识别", format_report(report))
+        for value in (True, "secret-window", 0, -1):
+            report["panel"]["follow_window_id"] = value
+            self.assertIsNone(public_report(report)["follow_window_id"])
+        report["panel"].update(follow_window_id=4)
+        report["panel_running"] = False
+        self.assertNotIn("实际监听窗口：4", format_report(report))
+        self.assertIsNone(public_report(report)["follow_window_id"])
+
     def test_copy_allowlist_excludes_all_private_strings(self):
         result = public_report(self.sample())
         self.assertNotIn("secret", json.dumps(result))

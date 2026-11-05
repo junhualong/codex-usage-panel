@@ -3,7 +3,7 @@ import json
 import time
 import tkinter as tk
 from test_usage import panel, WORK, event, line, usage
-from test_follow import A, B, APP_ID, navigation
+from test_follow import A, B, APP_ID, navigation, window_ready, window_focus, window_closed
 from test_speed import generated, settled, started
 
 base = WORK / "gui-follow-fixtures" / APP_ID
@@ -80,10 +80,45 @@ try:
         stream.write(line(event(usage(5000, 4500, 600, 100))))
     until(lambda: app.snapshot.total.total_tokens == 5600)
     assert app.snapshot.speed.tokens_per_second == 150
+    original_settings = (app.mode, app.theme_id, app.icon, app.topmost, app.zoom)
+    with route.open("a", encoding="utf-8") as stream:
+        stream.write(window_focus(1, 6) + window_ready(4, 7) + navigation("/local/" + A, 8, window=4) + window_focus(4, 9))
+    until(lambda: app.follow_selection.window_id == 4 and app.snapshot.session_id == A and app.snapshot.total.total_tokens == 1100)
+    app.publish_status()
+    status = json.loads((base / "state/status.json").read_text(encoding="utf-8"))
+    assert status["follow_window_id"] == status["reader_health"]["follow"]["window_id"] == 4
+    assert status["follow_process_id"] == 47300 and "08:00:08" in status["navigation_timestamp"]
+    assert "实际监听窗口：4" in app.follow_hint()
+    with route.open("a", encoding="utf-8") as stream:
+        stream.write(window_focus(1, 10))  # Focus switch without another navigation.
+    until(lambda: app.follow_selection.window_id == 1 and app.snapshot.total.total_tokens == 5600)
+    with route.open("a", encoding="utf-8") as stream:
+        stream.write(window_closed(1, 11))
+    until(lambda: app.follow_selection.window_id == 4 and app.snapshot.total.total_tokens == 1100)
+    with route.open("a", encoding="utf-8") as stream:
+        stream.write(window_closed(4, 12) + navigation("/local/" + B, 13, window=4))
+    until(lambda: app.follow_selection.window_id is None and app.snapshot.total.total_tokens is None)
+    assert app.state()[0] == "等待会话"
+    assert app.snapshot.speed.tokens_per_second is None
+    with route.open("a", encoding="utf-8") as stream:
+        stream.write(window_ready(7, 14) + window_focus(7, 15))
+    until(lambda: app.follow_selection.window_id == 7)
+    assert app.snapshot.total.total_tokens is None
+    with route.open("a", encoding="utf-8") as stream:
+        stream.write(navigation("/local/" + B, 16, window=7))
+    until(lambda: app.snapshot.session_id == B and app.snapshot.total.total_tokens == 5600)
+    assert app.snapshot.speed.tokens_per_second == 150
+    app.handle_command("rediscover")
+    until(lambda: app.follow_selection.window_id == 7 and app.snapshot.total.total_tokens == 5600)
+    assert (app.mode, app.theme_id, app.icon, app.topmost, app.zoom) == original_settings
+    transitions = (base / "state/panel-follow.log").read_text(encoding="utf-8")
+    assert "(47300, 4)" in transitions and "(47300, 7)" in transitions
     assert not failures, failures
     print(json.dumps({"gui_follow": "passed", "route_switch": "A -> B -> A -> remote -> B",
                       "stale_snapshot": "ignored", "unknown_route": "old totals cleared",
                       "incremental_usage": "4400 -> 5600 tokens", "cache_percent": 90,
-                      "speed_switch": "25 -> 100 -> unknown -> 100 -> 150 tok/s"}, ensure_ascii=False))
+                      "speed_switch": "25 -> 100 -> unknown -> 100 -> 150 tok/s",
+                      "window_switch": "1 -> 4 -> focus 1 -> close 1 -> 4 -> all closed -> 7 -> rediscover 7",
+                      "window_diagnostics": "reported", "preferences": "preserved"}, ensure_ascii=False))
 finally:
     app.close()

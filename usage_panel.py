@@ -670,8 +670,10 @@ class UsagePanel:
             "当前 Codex 会话（索引暂无名称）" if self.snapshot.session_id else "尚未识别聊天名称")
 
     def follow_hint(self):
-        method = ("跟随方式：读取 Codex 主窗口的本地导航记录，随切换聊天更新"
+        method = ("跟随方式：自动识别最近活动的 Codex 主窗口，随切换聊天更新"
                   if self.follow_enabled else f"固定会话：读取指定日志\n{self.path}")
+        if self.follow_enabled:
+            method += f"\n实际监听窗口：{self.follow_selection.window_id or '尚未识别'}"
         state, reason, _ = self.state()
         return f"{method}\n当前聊天：{self.session_name()}\n会话 ID：{self.snapshot.session_id or '—'}\n{state}：{reason}"
 
@@ -1134,7 +1136,9 @@ class UsagePanel:
                     self.report_reader_error("自动跟随", exc)
                     follower = None
                     selection = Selection(error=f"当前聊天识别失败，正在重试：{type(exc).__name__}: {exc}")
-                self.reader_checked("follow", selection.error, generation)
+                self.reader_checked("follow", selection.error, generation, window_id=selection.window_id,
+                                    desktop_pid=selection.desktop_pid,
+                                    navigation_timestamp=selection.navigation_timestamp)
                 try:
                     self.follow_queue.put_nowait((generation, selection))
                 except queue.Full:
@@ -1156,6 +1160,16 @@ class UsagePanel:
             return False
         previous = self.follow_selection
         self.follow_selection = selection
+        old_window = (previous.desktop_pid, previous.window_id)
+        new_window = (selection.desktop_pid, selection.window_id)
+        if old_window != new_window:
+            with self.reader_log_lock:
+                try:
+                    with (self.state_dir / "panel-follow.log").open("a", encoding="utf-8") as stream:
+                        stream.write(f"{datetime.now().astimezone().isoformat(timespec='seconds')} [自动跟随窗口] "
+                                     f"{old_window} -> {new_window}；{selection.window_reason or selection.message or selection.error}\n")
+                except OSError:
+                    pass
         if selection.path:
             if previous.path != selection.path or previous.session_id != selection.session_id:
                 self.select_session(selection.path)
@@ -1185,6 +1199,10 @@ class UsagePanel:
                 "usage_log": str(self.path) if not self.follow_enabled or self.follow_selection.path else "",
                 "usage_log_available": bool(not self.follow_enabled or self.follow_selection.path),
                 "auto_follow": self.follow_enabled,
+                "follow_window_id": self.follow_selection.window_id if self.follow_enabled else None,
+                "follow_process_id": self.follow_selection.desktop_pid if self.follow_enabled else None,
+                "follow_window_reason": self.follow_selection.window_reason if self.follow_enabled else "固定会话",
+                "navigation_timestamp": self.follow_selection.navigation_timestamp if self.follow_enabled else "",
                 "follow_reader_alive": bool(self.follow_worker and self.follow_worker.is_alive()),
                 "usage_reader_alive": bool(self.worker and self.worker.is_alive()),
                 "material": "acrylic" if self.material and self.material.enabled else "solid",

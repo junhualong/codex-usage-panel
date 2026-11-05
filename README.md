@@ -8,7 +8,7 @@ Windows 桌面上的 Codex 本地用量面板：自动跟随主窗口当前聊�
 
 使用 **Windows 10 / 11 x64** 和本机 Codex 桌面应用。便携包内置运行环境，无需安装 Python、PowerShell 7 或其他依赖，也无需管理员权限。
 
-1. 获取 `CodexUsagePanel-v1.0.6-windows-x64.zip`，把整个 `CodexUsagePanel` 文件夹解压到固定位置。
+1. 获取 `CodexUsagePanel-v1.0.7-windows-x64.zip`，把整个 `CodexUsagePanel` 文件夹解压到固定位置。
 2. 双击 `CodexUsagePanel.exe`。入口会启动后台监听；Codex 已打开时显示面板，否则等待 Codex 打开。
 3. 如需重启电脑后自动使用，勾选“登录 Windows 后自动待命，随 Codex 打开和关闭面板”。
 4. 可点击“创建桌面快捷方式”。关闭启动设置窗口后，后台监听继续运行，托盘保留操作入口；Windows 可能将图标放在任务栏的隐藏图标区域。
@@ -18,6 +18,13 @@ Windows 桌面上的 Codex 本地用量面板：自动跟随主窗口当前聊�
 项目：[junhualong/codex-usage-panel](https://github.com/junhualong/codex-usage-panel)。从 [Releases](https://github.com/junhualong/codex-usage-panel/releases) 下载便携 ZIP，旧版本也保留在该页面；源码的“Download ZIP”不能代替便携包。仓库也提供手动运行的 GitHub Actions 构建流程，产物在该次运行的 Artifacts 中。
 
 当前构建未做数字签名。支持目标为 Windows 10/11 x64；本地已验证 Windows 11，尚未完成其他电脑或干净虚拟机上的验收。
+
+## v1.0.7 更新：主窗口自动识别
+
+- 根据本机导航日志中的主窗口类型、焦点及关闭事件，自动跟随最近活动的 Codex 主窗口；窗口编号变化或原窗口关闭后重新选择。多个主窗口切换焦点时使用各自已记录的聊天；切到其他应用时保持最近活动的主窗口，辅助窗口和后台回复不改变选择。
+- 原窗口关闭且没有可用主窗口时清空旧会话，显示等待；新窗口尚无导航记录时不沿用旧聊天的数据。“重新识别聊天”也会重新识别主窗口，无需手工修改编号。
+- “运行状态与诊断”显示实际监听窗口编号、桌面进程、识别依据及最近导航记录时间；跟随状态悬浮说明也显示窗口编号。窗口切换记录写入数据目录的 `panel-follow.log`，不重复记录每次轮询。
+- 保留现有配置和显示偏好。旧的 `follow_window_id` 只在日志缺少主窗口元数据时作为兼容后备值，不覆盖已识别的主窗口；统计、缓存命中率和均速计算不变。
 
 ## v1.0.6 更新
 
@@ -88,7 +95,7 @@ Windows 桌面上的 Codex 本地用量面板：自动跟随主窗口当前聊�
 | `desktop_logs_root` | 自定义桌面导航日志目录 |
 | `refresh_ms` | 日志检查间隔，250～60000 毫秒，默认 1000 |
 | `auto_follow` | 自动跟随当前本地聊天，默认 true |
-| `follow_window_id` | 主窗口编号，默认 1 |
+| `follow_window_id` | 旧格式日志缺少主窗口元数据时的兼容编号，默认 1；识别到主窗口后自动选择 |
 
 路径支持 `%环境变量%` 和 `~`。修改配置后停止监听并重新启动。源代码模式下，如果项目根目录已经有 `config.json`，会优先保留其配置和旧状态位置，不自动覆盖。
 
@@ -113,7 +120,7 @@ Windows 桌面上的 Codex 本地用量面板：自动跟随主窗口当前聊�
 - 关闭 Codex 主窗口后面板通常在约 1～2 秒内退出；后台监听继续等待重开。最小化 Codex 不关闭面板。
 - 手动关闭面板后，本次 Codex 打开期间不会反复弹出；可从托盘或入口的“启动 / 显示面板”重新显示。托盘“隐藏面板”保留当前进程和读取进度，隐藏状态只在本次运行有效。
 
-目前只支持主窗口的本地聊天。远程主机、云端聊天和多个主窗口的独立跟随尚未实现。累计 token 不等于当前上下文占用，缓存命中率也不代表费用折扣。Codex 日志格式变化时可能需要适配。
+目前只支持本地聊天，一个面板自动跟随最近活动的主窗口；尚未为每个主窗口分别显示独立面板。窗口和聊天识别以 Codex 实际写出的日志为依据，尚无新焦点记录时保持最近确认的窗口；远程主机和云端聊天用量尚未支持。累计 token 不等于当前上下文占用，缓存命中率也不代表费用折扣。Codex 日志格式变化时可能需要适配。
 
 ## 停止和移除
 
@@ -166,7 +173,7 @@ python -m venv .local\build-venv
 构建产物：
 
 - `dist/CodexUsagePanel/`：可直接运行的完整文件夹。
-- `dist/CodexUsagePanel-v1.0.6-windows-x64.zip`：给其他人的便携包。
+- `dist/CodexUsagePanel-v1.0.7-windows-x64.zip`：给其他人的便携包。
 - `dist/SHA256SUMS.txt`：ZIP 的 SHA-256 校验值。
 
 构建只收集程序、运行时和允许分发的说明文件，并检查个人配置、会话日志是否误入包。中间文件放在 `.local/build`；`.local`、`dist`、本机配置和快捷方式都被 Git 忽略。第三方许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，本项目自身的开源许可证尚未选择。
@@ -207,6 +214,8 @@ python -B -X utf8 tests\test_portable.py
 `test_session_cache.py` 和 `test_diagnostics.py` 随逻辑测试运行，覆盖缓存恢复、文件变更失效、半条日志、速度状态、过期线程、容量上限、诊断脱敏和隔离命令事件。`gui_controls_test.py` 验证隐藏／找回、诊断操作及保存失败后的提示和恢复；`gui_tray_test.py` 验证真实托盘消息、菜单状态、清理和模拟 Explorer 重建通知，不重启实际 Explorer。`gui_lifecycle_test.py` 通过隔离检测器覆盖托盘操作到监听、IPC 和面板的完整链路，不关闭真实 Codex。
 
 `gui_reader_recovery_test.py` 使用独立日志和 Tk 窗口注入读取异常、后台线程退出及刷新异常，验证自动恢复、恢复后的聊天切换和增量统计，以及空闲/远程页面不误重启。
+
+`test_follow.py` 还覆盖主窗口编号变化、仅焦点切换、旧窗口关闭及迟到事件、辅助窗口干扰、日志轮转/截断和旧配置后备；`gui_follow_test.py` 验证这些选择经过后台队列后实际切换统计、清空失效数据、更新诊断，并保留显示偏好。跟随看似停住时，先在诊断中核对实际窗口编号、当前聊天和最近导航记录，再使用“重新识别聊天”；数据时间较旧本身不代表故障。
 
 无法启动时查看数据目录内的 `launcher-error.log`；旧入口可能使用 `autostart-error.log`。面板读取、刷新和回调错误记录在 `panel-error.log`，包含异常及恢复信息；相同读取错误最多每分钟记录一次。`status.json` 中的 `follow_reader_alive`、`usage_reader_alive` 可辅助确认后台线程状态；等待非本地聊天时用量读取线程停止属于正常行为。自定义 Codex 数据目录且未继承环境变量时，在配置中显式填写 `codex_home`。
 

@@ -109,16 +109,21 @@ class ControlsTests(unittest.TestCase):
     def test_diagnostic_buttons_and_copy_use_safe_report(self):
         window = tk.Toplevel(self.root)
         report = test_diagnostics.DiagnosticsTests().sample()
+        report["panel"].update(follow_window_id=4, follow_process_id=47300,
+                               follow_window_reason="最近聚焦的主窗口", navigation_timestamp="2026-11-05T06:41:31Z")
         sent = []
         diagnostic = DiagnosticsWindow(window, provider=lambda: report, sender=lambda action: sent.append(action) or True)
         try:
             self.root.update()
             self.assertIn("secret-chat", diagnostic.body.get("1.0", "end"))
+            self.assertIn("实际监听窗口：4", diagnostic.body.get("1.0", "end"))
+            self.assertIn("最近导航记录：", diagnostic.body.get("1.0", "end"))
             diagnostic.buttons["reload"].invoke()
             self.assertEqual(sent, ["reload"])
             self.assertIn("请求已发送", diagnostic.feedback.get())
             diagnostic.copy()
             self.assertNotIn("secret", self.root.clipboard_get())
+            self.assertEqual(json.loads(self.root.clipboard_get())["follow_window_id"], 4)
             window.after_cancel(diagnostic.job)
             report["panel_running"] = False
             diagnostic.refresh()
