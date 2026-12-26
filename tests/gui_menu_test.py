@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from gui_panel_test import make_panel
 from panel_menu import ThemedMenu, menu_border, menu_position
-from panel_visuals import THEMES
+from panel_visuals import ICONS, THEMES
 from test_usage import panel
 
 
@@ -255,6 +255,29 @@ class MenuGuiTests(unittest.TestCase):
                         self.assertLessEqual(node.window.winfo_y()+node.height, bottom)
                         self.assertEqual(sum(row[5] for row in node.rows), 1)
                     self.post(self.app.appearance_menu(kind), check)
+
+    def test_icon_previews_follow_rows_and_scroll_to_the_last_choice(self):
+        self.app.set_icon("gear")
+        theme = self.app.theme_id
+        images = set(self.root.image_names())
+        def choose(popup, node):
+            self.assertEqual([row[3] for row in node.rows], list(ICONS.values()))
+            self.assertEqual(len(node.previews), len(ICONS))
+            first = [str(image) for image in node.previews]
+            node.key(SimpleNamespace(keysym="End"))
+            self.assertEqual(node.active, len(ICONS)-1)
+            self.assertLessEqual(node.rows[-1][1], node.canvas.canvasy(0)+node.height-2)
+            items = node.canvas.find_withtag("icon_preview")
+            self.assertEqual([node.canvas.itemcget(item, "image") for item in items], first)
+            for item, row in zip(items, node.rows):
+                x1, y1, x2, y2 = node.canvas.bbox(item)
+                self.assertTrue(node.gutter <= x1 < x2 < node.text_x)
+                self.assertTrue(row[0] <= y1 < y2 <= row[1])
+            node.key(SimpleNamespace(keysym="Return"))
+        self.post(self.app.appearance_menu("icon"), choose, (0, 0, 600, 180))
+        self.assertEqual(self.app.icon, "compass")
+        self.assertEqual(self.app.theme_id, theme)
+        self.assertLessEqual(len(set(self.root.image_names()) - images), 1)
 
     def test_mouse_selection_keeps_independent_theme_and_updates_model(self):
         self.app.set_icon("pulse")

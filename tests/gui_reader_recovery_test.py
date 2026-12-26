@@ -1,5 +1,7 @@
 """Fault injection for reader recovery; all logs, threads and windows are isolated."""
 import gc
+import hashlib
+import sqlite3
 import time
 import tkinter as tk
 import unittest
@@ -18,7 +20,7 @@ class ReaderRecoveryTests(unittest.TestCase):
         # Reclaim the previous case's destroyed Tk objects on the UI thread,
         # before a new log-reader thread can trigger cyclic garbage collection.
         gc.collect()
-        self.base = BASE / self._testMethodName
+        self.base = BASE / hashlib.sha256(self.id().encode()).hexdigest()[:10]
         self.day = self.base / "sessions" / "2026" / "10" / "23"
         self.logs = self.base / "logs" / "2026" / "10" / "23"
         self.day.mkdir(parents=True)
@@ -234,6 +236,82 @@ class ReaderRecoveryTests(unittest.TestCase):
         self.app.handle_command("reload")
         self.ready(A, 5600)
         self.assertFalse(self.app.reader_health["usage"]["reused_checkpoint"])
+
+    def test_rename_updates_title_without_resetting_usage_or_worker(self):
+        index = self.base / "session_index.jsonl"
+        index.write_bytes(line({"id": A, "thread_name": "before"}))
+        self.start()
+        self.ready()
+        self.until(lambda: self.app.session_name() == "before")
+        generation, worker = self.app.generation, self.app.worker
+        with index.open("ab") as stream:
+            stream.write(line({"id": A, "thread_name": "after"}))
+        self.until(lambda: self.app.session_name() == "after")
+        self.assertIs(self.app.worker, worker)
+        self.assertEqual(self.app.generation, generation)
+        self.assertEqual(self.app.snapshot.total.total_tokens, 1100)
+
+    def test_fixed_session_reads_title_changes_without_starting_follow(self):
+        self.config["auto_follow"] = False
+        index = self.base / "session_index.jsonl"
+        self.start()
+        self.ready()
+        index.write_bytes(line({"id": A, "thread_name": "renamed"}))
+        self.until(lambda: self.app.session_name() == "renamed")
+        self.assertIsNone(self.app.follow_worker)
+        self.assertEqual(self.app.snapshot.total.total_tokens, 1100)
+
+    def test_wrong_database_identity_is_rejected_then_valid_log_recovered(self):
+        original = self.paths[A].read_bytes()
+        self.paths[A].write_bytes(self.paths[B].read_bytes())
+        self.start()
+        self.until(lambda: "不一致" in self.app.snapshot.error)
+        self.assertEqual(self.app.snapshot.session_id, A)
+        self.assertIsNone(self.app.snapshot.total.total_tokens)
+        self.assertFalse(self.app.read_cache.summary()["entries"])
+        self.until(lambda: not self.app.follow_selection.path)
+        self.paths[A].write_bytes(original)
+        self.ready()
+        self.assertEqual(self.app.snapshot.session_id, A)
+
+    def test_missing_history_downgrades_and_resumes_current_log(self):
+        original = self.paths[A].read_bytes()
+        self.paths[A].unlink()
+        con = sqlite3.connect(self.base / "state_5.sqlite")
+        try:
+            con.execute("create table threads(id text, rollout_path text, tokens_used integer)")
+            con.execute("insert into threads values(?,?,?)", (A, str(self.paths[A]), 930))
+            con.commit()
+        finally:
+            con.close()
+        self.start()
+        self.ready(A, 930)
+        self.assertEqual(self.app.state()[0], "索引累计")
+        self.assertIsNone(self.app.snapshot.last.total_tokens)
+        self.paths[A].write_bytes(original)
+        self.ready()
+        self.assertEqual(self.app.snapshot.source, "log")
+        self.assertEqual(self.app.snapshot.last.total_tokens, 1100)
+
+    def test_archive_move_and_navigation_never_cross_report_recovery(self):
+        self.start()
+        self.ready()
+        target = self.base / "archived_sessions" / self.paths[A].name
+        target.parent.mkdir()
+        self.paths[A].replace(target)
+        self.until(lambda: self.app.path == target)
+        self.ready()
+        self.assertNotIn("[用量读取] 失败", self.error_log())
+        generation = self.app.generation
+        self.app.report_reader_error("用量读取", RuntimeError("sensitive"), generation)
+        self.app.apply_follow_selection(panel.Selection(session_id=B, path=str(self.paths[B])))
+        self.app.report_reader_recovered("用量读取", generation)
+        self.app.report_reader_recovered("用量读取", self.app.generation)
+        log = self.error_log()
+        self.assertIn(f"已取消（读取代次 {generation}", log)
+        self.assertNotIn("[用量读取] 已恢复", log)
+        self.assertNotIn("sensitive", log)
+        self.assertNotIn(str(target), log)
 
 
 if __name__ == "__main__":

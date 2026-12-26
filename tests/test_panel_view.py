@@ -73,7 +73,8 @@ class PanelViewTests(unittest.TestCase):
         self.assertEqual(app.speed_hint(), speed)
         self.assertIn("≈36.4 tok/s · 输出 1,413 · 耗时 38.77 秒", app.call_summary())
         for text in (last_copy, total_copy):
-            self.assertIn("不计工具执行等待", text)
+            self.assertIn("并行工具或计时缺失会影响结果", text)
+            self.assertNotIn("不计工具执行等待", text)
             self.assertIn("包含推理和工具参数输出", text)
             self.assertIn("数据时间（用量统计记录，本地时区）：2026-10-23", text)
             self.assertIn("不代表当前上下文占用", text)

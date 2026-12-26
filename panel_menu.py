@@ -7,6 +7,10 @@ from functools import lru_cache
 import os
 import tkinter as tk
 
+from PIL import ImageTk
+
+from panel_icons import frame_for, render_icon
+
 
 def menu_border(theme):
     # One quiet edge, rather than Windows' bright three-dimensional menu frame.
@@ -199,7 +203,16 @@ class _MenuWindow:
         self.content_height = position + self.padding
         left, top, right, bottom = popup.area
         self.gutter = max(24, round(27*popup.scale))
-        self.width = min(right-left, max(128, max((popup.font.measure(s) for s in labels), default=0) + 2*self.gutter + 2))
+        # Reuse one still per row while hovering. Other menus allocate no images.
+        scale = min(self.row_height-3, max(18, round(22*popup.scale))) / 44
+        self.previews = [
+            ImageTk.PhotoImage(render_icon(frame_for(key, scale, "等待新的调用", 0, popup.theme, False)),
+                               master=popup.owner)
+            for key in getattr(model, "icon_keys", ())
+        ]
+        self.text_x = self.gutter + (self.previews[0].width()+self.padding if self.previews else 0)
+        label_width = max((popup.font.measure(s) for s in labels), default=0)
+        self.width = min(right-left, max(128, label_width + self.text_x + self.gutter + 2))
         self.height = min(bottom-top, self.content_height + 2)
         self.window = tk.Toplevel(parent.window if parent else popup.owner)
         self.window.withdraw()
@@ -243,10 +256,12 @@ class _MenuWindow:
             elif selected:
                 c.create_rectangle(self.padding, top, self.width-self.padding-2, bottom,
                                    fill=theme.selected, outline="")
-            available = self.width-2*self.gutter
+            if self.previews:
+                c.create_image(self.gutter, middle, image=self.previews[index], anchor="w", tags=("icon_preview",))
+            available = self.width-self.text_x-self.gutter
             while label and self.popup.font.measure(label) > available:
                 label = label[:-2] + "…" if len(label) > 1 else ""
-            c.create_text(self.gutter, middle, text=label, anchor="w", font=self.popup.font,
+            c.create_text(self.text_x, middle, text=label, anchor="w", font=self.popup.font,
                           fill=theme.text if enabled else theme.muted)
             if selected:
                 x = self.gutter/2

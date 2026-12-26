@@ -6,9 +6,11 @@ import shutil
 import subprocess
 import sys
 import time
+from uuid import uuid4
 from test_usage import panel, WORK, event, usage, line
 
-base = WORK / "lifecycle-fixtures"
+# An old tray "exit" command must never be replayed by a later test run.
+base = WORK / "lifecycle-fixtures" / uuid4().hex[:8]
 app_dir = base / "app"
 state = base / "state"
 app_dir.mkdir(parents=True, exist_ok=True)
@@ -19,10 +21,11 @@ for name in ("usage_panel.py", "active_session.py", "generation_speed.py", "code
 source = base / "usage.jsonl"
 source.write_bytes(line(event(usage(), usage())))
 config = {"default_session": str(source), "sessions_root": str(base / "sessions"),
-          "state_dir": str(state), "refresh_ms": 250, "auto_follow": False}
+          "state_dir": str(state), "refresh_ms": 250, "auto_follow": False, "show_hotkey": False}
 (app_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
 expected_settings = {"session": str(source), "mode": "last", "topmost": False, "x": 80, "y": 90,
-                     "theme": "classic", "icon": "robot"}
+                     "theme": "classic", "icon": "robot", "layout": "standard", "background_style": "glass",
+                     "background_opacity": 55, "hover_deepen": True}
 (state / "settings.json").write_text(json.dumps(expected_settings), encoding="utf-8")
 
 spec = importlib.util.spec_from_file_location("isolated_autostart", app_dir / "codex_autostart.py")
@@ -39,8 +42,8 @@ import codex_autostart as auto
 import panel_tray
 RealTray = panel_tray.TrayIcon
 class TestTray(RealTray):
-    def __init__(self, action):
-        super().__init__(action)
+    def __init__(self, action, **kwargs):
+        super().__init__(action, **kwargs)
         def control():
             previous = None
             while not self.stopping:
@@ -80,7 +83,9 @@ def tray_action(action):
 def read(name):
     try:
         return json.loads((state / name).read_text(encoding="utf-8"))
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError):
+        # Windows can briefly deny a polling read while the writer replaces it.
+        # The bounded until() loop retries; a persistent failure still times out.
         return {}
 
 

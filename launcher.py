@@ -12,7 +12,8 @@ import threading
 import time
 import traceback
 
-from app_runtime import VERSION, app_command, app_directory, config_path, ensure_config, load_config
+from app_runtime import (BUILD, VERSION, app_command, app_directory, config_path, ensure_config,
+                         load_config, read_status, status_current)
 import codex_autostart as auto
 
 
@@ -35,7 +36,7 @@ def shutdown():
 def inspect():
     config = load_config()
     return {
-        "version": VERSION, "frozen": bool(getattr(sys, "frozen", False)),
+        "version": VERSION, "build": BUILD, "frozen": bool(getattr(sys, "frozen", False)),
         "app_dir": str(app_directory()), "config_path": str(config_path()),
         "state_dir": config["state_dir"],
         "sessions_root": config["sessions_root"], "sessions_found": Path(config["sessions_root"]).is_dir(),
@@ -48,14 +49,26 @@ def inspect():
 
 
 def show_panel(action="show"):
-    from panel_control import request
+    from panel_control import request, allow_foreground
     result = auto.start_independent()
     if auto.codex_window() is None:
         return {**result, "waiting_for_codex": True}
-    if not auto.panel_is_running():
-        auto.create_independent_process(app_command("--panel"))
+    state = Path(load_config()["state_dir"])
+    launched = False
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
+        # Let the watcher finish an in-flight launch before starting a manual
+        # replacement for a dismissed panel. The mutex guards the final race.
+        if not launched and not auto.panel_is_running():
+            watcher = read_status(state / "autostart-status.json")
+            dismissed = (status_current(watcher, "watcher_process_id")
+                         and watcher.get("panel_phase") in ("failed", "dismissed"))
+            if dismissed or time.monotonic() >= deadline - 7:
+                auto.create_independent_process(app_command("--panel"))
+                launched = True
+        status = read_status(state / "status.json")
+        if status_current(status):
+            allow_foreground(status.get("process_id"))
         if request(action):
             return {**result, "panel_action_requested": action}
         time.sleep(0.1)
@@ -135,7 +148,7 @@ def settings_window():
     frame = ttk.Frame(root, padding=24)
     frame.pack(fill="both", expand=True)
     ttk.Label(frame, text="Codex 用量面板", style="Title.TLabel").pack(anchor="w")
-    ttk.Label(frame, text=f"v{VERSION}  ·  当前聊天自动跟随  ·  本地统计", style="Muted.TLabel").pack(anchor="w", pady=(8, 18))
+    ttk.Label(frame, text=f"v{BUILD}  ·  当前聊天自动跟随  ·  本地统计", style="Muted.TLabel").pack(anchor="w", pady=(8, 18))
     status = tk.StringVar(value="正在启动后台监听…")
     ttk.Label(frame, textvariable=status, wraplength=500).pack(anchor="w", pady=(0, 12))
     results = queue.Queue()
@@ -233,7 +246,7 @@ def main():
         modes.add_argument("--" + name, action="store_true")
     parser.add_argument("--data-dir", help="独立配置和状态目录，用于隔离测试")
     parser.add_argument("--report", help="将命令结果写入 JSON 文件")
-    parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument("--version", action="version", version=BUILD)
     args = parser.parse_args()
     try:
         if args.inspect:

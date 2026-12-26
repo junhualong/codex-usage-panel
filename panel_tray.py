@@ -11,15 +11,35 @@ import win32con
 import win32gui
 
 
+def hotkey_parts(value):
+    if value is False or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ValueError("快捷键应为 Ctrl+Alt+U 等组合，或 false 禁用")
+    parts = [part.strip().upper() for part in value.split("+")]
+    modifiers = {"CTRL": 2, "ALT": 1, "SHIFT": 4, "WIN": 8}
+    if len(parts) < 2 or any(part not in modifiers for part in parts[:-1]) or len(set(parts[:-1])) != len(parts)-1:
+        raise ValueError("快捷键需要修饰键 Ctrl/Alt/Shift/Win 和一个字母、数字或 F1～F24")
+    key = parts[-1]
+    vk = ord(key) if len(key) == 1 and key.isascii() and key.isalnum() else (
+        0x70 + int(key[1:]) - 1 if key.startswith("F") and key[1:].isdigit() and 1 <= int(key[1:]) <= 24 else 0)
+    if not vk:
+        raise ValueError("快捷键末项只支持字母、数字或 F1～F24")
+    return sum(modifiers[part] for part in parts[:-1]) | 0x4000, vk
+
+
 class TrayIcon:
     CALLBACK = win32con.WM_APP + 1
     UPDATE = win32con.WM_APP + 2
     ACTIONS = {1001: "show", 1002: "hide", 1003: "recenter", 1004: "diagnostics", 1005: "settings", 1006: "exit"}
 
-    def __init__(self, action):
+    def __init__(self, action, hotkey=False):
         self.action = action
         self.hwnd = self.icon = None
         self.error = ""
+        self.hotkey = hotkey
+        self.hotkey_registered = False
+        self.hotkey_error = ""
         self.present = False
         self.stopping = False
         self.state = {}
@@ -76,6 +96,8 @@ class TrayIcon:
             "面板已隐藏" if state.get("hidden") and state.get("panel_running") else
             "面板运行中" if state.get("panel_running") else "面板已关闭")
         self.tip = "Codex 用量面板 · " + label
+        if self.hotkey_registered:
+            self.tip += " · " + self.hotkey
         if self.hwnd:
             self.retry_at = time.monotonic() + 5
             win32gui.PostMessage(self.hwnd, self.UPDATE, 0, 0)
@@ -119,6 +141,8 @@ class TrayIcon:
                     self.popup()
                 elif event in (0x400, 0x401):  # NIN_SELECT / NIN_KEYSELECT
                     self.action("show" if self.state.get("codex_open") else "settings")
+            elif message == win32con.WM_HOTKEY and wparam == 1:
+                self.action("show" if self.state.get("codex_open") else "settings")
             elif message == win32con.WM_CLOSE:
                 win32gui.DestroyWindow(hwnd)
             elif message == win32con.WM_DESTROY:
@@ -142,6 +166,17 @@ class TrayIcon:
             win32gui.RegisterClass(wc)
             registered = True
             self.hwnd = win32gui.CreateWindow(name, "Codex 用量面板后台", 0, 0, 0, 0, 0, 0, 0, instance, None)
+            try:
+                parts = hotkey_parts(self.hotkey)
+                if parts:
+                    user = ctypes.WinDLL("user32", use_last_error=True)
+                    user.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+                    user.RegisterHotKey.restype = wintypes.BOOL
+                    self.hotkey_registered = bool(user.RegisterHotKey(self.hwnd, 1, *parts))
+                    if not self.hotkey_registered:
+                        self.hotkey_error = f"快捷键 {self.hotkey} 注册失败，可能已被其他程序占用（Windows {ctypes.get_last_error()}）"
+            except (ValueError, OSError) as exc:
+                self.hotkey_error = str(exc)
             self.icon = self.create_icon()
             try:
                 self.notify(add=True)
@@ -157,6 +192,11 @@ class TrayIcon:
             self.ready.set()
             if self.hwnd:
                 try:
+                    if self.hotkey_registered:
+                        user = ctypes.WinDLL("user32", use_last_error=True)
+                        user.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+                        user.UnregisterHotKey(self.hwnd, 1)
+                        self.hotkey_registered = False
                     win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (self.hwnd, 1))
                     if win32gui.IsWindow(self.hwnd):
                         win32gui.DestroyWindow(self.hwnd)

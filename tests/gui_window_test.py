@@ -70,12 +70,12 @@ class WindowInteractionTests(unittest.TestCase):
     def test_all_borders_and_corners_resize_with_matching_cursor(self):
         for expanded in (False, True):
             self.app.set_expanded(expanded)
-            height = self.app.EXPANDED_HEIGHT if expanded else self.app.BAR_HEIGHT
+            width, height = self.app.view_width, self.app.view_height
             for edge, x, y, dx, dy in (
-                ("e", self.app.WIDTH - 2, height / 2, 120, 0), ("w", 2, height / 2, -120, 0),
-                ("n", self.app.WIDTH / 2, 2, 0, -12), ("s", self.app.WIDTH / 2, height - 2, 0, 12),
-                ("nw", 6, 6, -120, -24), ("ne", self.app.WIDTH - 6, 6, 120, -24),
-                ("sw", 6, height - 6, -120, 24), ("se", self.app.WIDTH - 6, height - 6, 120, 24)):
+                ("e", width - 2, height / 2, 120, 0), ("w", 2, height / 2, -120, 0),
+                ("n", width / 2, 2, 0, -12), ("s", width / 2, height - 2, 0, 12),
+                ("nw", 6, 6, -120, -24), ("ne", width - 6, 6, 120, -24),
+                ("sw", 6, height - 6, -120, 24), ("se", width - 6, height - 6, 120, 24)):
                 self.app.reset_size()
                 self.app.place_window(250, 180)
                 self.root.update()
@@ -93,11 +93,11 @@ class WindowInteractionTests(unittest.TestCase):
     def test_minimum_and_maximum_size_keep_controls_accessible(self):
         for expanded in (False, True):
             self.app.set_expanded(expanded)
-            height = self.app.EXPANDED_HEIGHT if expanded else self.app.BAR_HEIGHT
-            self.gesture(self.app.WIDTH - 2, height / 2, -10000, 0)
+            width, height = self.app.view_width, self.app.view_height
+            self.gesture(width - 2, height / 2, -10000, 0)
             self.assertAlmostEqual(self.app.zoom, self.app.MIN_ZOOM)
             self.assert_visible()
-            self.gesture(self.app.WIDTH - 2, height / 2, 10000, 0)
+            self.gesture(width - 2, height / 2, 10000, 0)
             self.assertLessEqual(self.app.zoom, self.app.MAX_ZOOM)
             self.assert_visible()
             self.assertLessEqual(self.app.canvas.bbox("close")[2], self.root.winfo_width())
@@ -108,7 +108,7 @@ class WindowInteractionTests(unittest.TestCase):
         self.root.update()
         original = self.bounds()[:2]
         self.app.set_expanded(True)
-        self.gesture(self.app.WIDTH - 2, 182, 230, 0)
+        self.gesture(self.app.view_width - 2, 182, 230, 0)
         expected = panel.clamp_position(*original, self.app.px(self.app.WIDTH), self.app.px(self.app.BAR_HEIGHT),
                                         (left, top, right, bottom))
         for _ in range(5):

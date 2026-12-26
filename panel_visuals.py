@@ -41,7 +41,11 @@ THEMES = {
 }
 DEFAULT_THEME = "classic"
 ICONS = {"terminal": "终端光标", "robot": "微型机器人", "pulse": "数据脉冲",
-         "orbit": "轨道星核", "gear": "齿轮核心"}
+         "orbit": "轨道星核", "gear": "齿轮核心", "chip": "芯片",
+         "headphones": "监听耳机", "cat": "小猫", "rocket": "小火箭",
+         "coffee": "热咖啡", "compass": "指南针"}
+ICON_PERIODS = {"chip": 1.8, "headphones": 1.6, "cat": 3.2,
+                "rocket": 1.5, "coffee": 2.4, "compass": 4.8}
 DEFAULT_ICON = "robot"
 
 
@@ -64,12 +68,15 @@ def icon_pose(icon, state, elapsed, animate=True):
         return ((elapsed % 6) * math.tau / 6 if active else 0.0,)
     if icon == "gear":
         return ((elapsed % 12) * math.tau / 12 if active else 0.0,)
+    if icon in ICON_PERIODS:
+        period = ICON_PERIODS[icon]
+        return ((elapsed % period) * math.tau / period if active else 0.0,)
     return ()
 
 
-def acrylic_color(tint):
+def acrylic_color(tint, opacity=85):
     """Windows expects AABBGGRR; opacity applies to the material, not foreground text."""
-    return 0xD9000000 | int(tint[5:7] + tint[3:5] + tint[1:3], 16)
+    return round(255 * max(0, min(100, opacity)) / 100) << 24 | int(tint[5:7] + tint[3:5] + tint[1:3], 16)
 
 
 class AccentPolicy(ctypes.Structure):
@@ -132,6 +139,8 @@ class WindowMaterial:
         self.hwnd = None
         self.user = self.gdi = None
         self.last_size = None
+        self.mode = "solid"
+        self.opacity = 100
         if os.name != "nt" or sys.getwindowsversion().build < 17763:
             self.reason = "当前系统使用实色背景"
             return
@@ -153,19 +162,23 @@ class WindowMaterial:
             self.reason = f"毛玻璃不可用，使用实色背景：{exc}"
             self.hwnd = None
 
-    def apply(self, allowed, tint=THEMES[DEFAULT_THEME].background):
+    def apply(self, allowed, tint=THEMES[DEFAULT_THEME].background, mode="glass", opacity=85):
         self.enabled = False
         if not self.hwnd:
             return
         # Canvas black reveals the selected material; labels remain fully opaque.
-        accent = AccentPolicy(4 if allowed else 0, 2, acrylic_color(tint), 0)
+        # Transparent gradient keeps the desktop sharp; the Canvas foreground
+        # remains opaque. Do not use Tk's whole-window -alpha for this material.
+        accent = AccentPolicy((2 if mode == "clear" else 4) if allowed else 0, 2, acrylic_color(tint, opacity), 0)
         data = CompositionData(19, ctypes.addressof(accent), ctypes.sizeof(accent))
         try:
             self.root.attributes("-transparentcolor", "")
             if not self.user.SetWindowCompositionAttribute(self.hwnd, ctypes.byref(data)):
                 raise OSError(ctypes.get_last_error(), "Windows 未能启用背景材质")
             self.enabled = allowed
-            self.reason = "Windows 原生毛玻璃" if allowed else "系统关闭透明效果或启用高对比度，使用实色背景"
+            self.mode = mode if allowed else "solid"
+            self.opacity = opacity if allowed else 100
+            self.reason = (f"清透半透明 · 背景不透明度 {opacity}%" if mode == "clear" else "Windows 原生毛玻璃") if allowed else "使用实色背景"
         except (OSError, AttributeError) as exc:
             self.reason = f"毛玻璃不可用，使用实色背景：{exc}"
         self.last_size = None

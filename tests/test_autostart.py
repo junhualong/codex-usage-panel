@@ -1,5 +1,4 @@
 import unittest
-import json
 from unittest.mock import patch
 from test_usage import panel
 import codex_autostart as auto
@@ -102,7 +101,8 @@ class AutoStartTests(unittest.TestCase):
         with patch.object(auto, "load_config", return_value={"state_dir": "."}), \
                 patch.object(auto, "create_independent_process", return_value=123), \
                 patch.object(auto, "panel_is_running", side_effect=[False, True, True]), \
-                patch.object(auto.Path, "read_text", side_effect=[json.dumps(stale), json.dumps(fresh)]), \
+                patch.object(auto, "read_status", side_effect=[stale, fresh]), \
+                patch.object(auto, "status_current", return_value=True), \
                 patch.object(auto, "process_in_job", side_effect=[OSError("old PID is gone"), False]), \
                 patch.object(auto.time, "monotonic", side_effect=[0, 1, 2]), \
                 patch.object(auto.time, "sleep"):

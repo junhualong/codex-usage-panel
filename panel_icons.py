@@ -7,7 +7,7 @@ import math
 
 from PIL import Image, ImageColor, ImageDraw, ImageTk
 
-from panel_visuals import icon_pose
+from panel_visuals import ICON_PERIODS, icon_pose
 
 
 SUPERSAMPLE = 6
@@ -37,6 +37,8 @@ def frame_for(icon, scale, state, elapsed, theme, animate=True):
         # The six-tooth gear repeats every 60 degrees; never rotate a small bitmap.
         period, steps = (math.tau / 6, 32) if icon == "gear" else (math.tau, 96)
         pose = ((round(pose[0] / period * steps) % steps) * period / steps,)
+    elif icon in ICON_PERIODS:
+        pose = ((round(pose[0] * 48 / math.tau) % 48) * math.tau / 48,)
     ink = (theme.warning if state == "读取失败" else
            theme.muted if state in ("等待会话", "等待统计", "读取中") else theme.accent)
     return IconFrame(icon, (max(1, round(48 * scale)), max(1, round(44 * scale))),
@@ -138,6 +140,51 @@ def render_icon(frame):
         draw.polygon([xy(point) for point in outline], fill=surface)
         line(outline + outline[:1], caps=False)
         ellipse((-5.4, -5.4, 5.4, 5.4), (0, 0, 0, 0), ink)
+    elif frame.icon == "chip":
+        for side in (-1, 1):
+            for pin in (-7, 0, 7):
+                line([(side*11, pin), (side*16, pin)])
+                line([(pin, side*11), (pin, side*16)])
+        rounded((-12, -12, 12, 12), 4)
+        r = 5 + 1.7 * math.sin(frame.pose[0])
+        rounded((-r, -r, r, r), 1.8, ink, None)
+    elif frame.icon == "headphones":
+        draw.arc(box((-14.5, -15, 14.5, 14)), 180, 360, ink, round(stroke * unit))
+        for x in (-12.4, 12.4):
+            rounded((x-3.7, -2.5, x+3.7, 12), 3, ink, None)
+        for index, x in enumerate((-4.8, 0, 4.8)):
+            half = 2.1 + 5.2 * math.sin(frame.pose[0] + index*1.2)**2
+            line([(x, 3-half), (x, 3+half)], line_width=2.5)
+    elif frame.icon == "cat":
+        face = [(-15, -15), (-5, -9), (5, -9), (15, -15), (15, 5),
+                (11, 11), (5, 13), (-5, 13), (-11, 11), (-15, 5)]
+        draw.polygon([xy(p) for p in rounded_path(face, 3.5)], fill=ink)
+        gaze = math.sin(frame.pose[0])
+        for x in (-6.6+gaze, 6.6+gaze):
+            rounded((x-1.7, -3.5, x+1.7, 2.5), 1.7, surface, None)
+        line([(-3.4, 5), (0, 7), (3.4, 5)], surface, 2.3)
+    elif frame.icon == "rocket":
+        hull = [(15, -15), (14, -6), (10, 1), (7, 4), (7, 10), (0, 15),
+                (-1, 8), (-5, 9), (-9, 5), (-8, 1), (-15, 0), (-10, -7),
+                (-4, -7), (-1, -10), (6, -14)]
+        draw.polygon([xy(p) for p in rounded_path(hull, 1.6)], fill=ink)
+        ellipse((1, -9, 9, -1), surface)
+        flame = 13.1 + 2.2 * math.sin(frame.pose[0])
+        line([(-9.3, 9.3), (-flame, flame)], line_width=3.5)
+    elif frame.icon == "coffee":
+        ellipse((4, -3, 16, 8), None, ink)
+        rounded((-14, -3, 10, 12), 5, ink, None)
+        line([(-14, 15), (12, 15)], line_width=2.2)
+        for x in (-6.5, 2.5):
+            steam = [(x + 1.5*math.sin(frame.pose[0] + i*.45), -7-i*.75) for i in range(13)]
+            line(steam, line_width=2.35)
+    elif frame.icon == "compass":
+        ellipse((-16, -16, 16, 16), surface, ink)
+        angle = math.pi/4 + .9 * math.sin(frame.pose[0])
+        dx, dy = math.sin(angle), -math.cos(angle)
+        needle = [(11*dx, 11*dy), (-4.8*dy, 4.8*dx), (-11*dx, -11*dy), (4.8*dy, -4.8*dx)]
+        draw.polygon([xy(p) for p in needle], fill=ink)
+        ellipse((-1.9, -1.9, 1.9, 1.9), surface)
     else:
         raise ValueError(f"Unknown status icon: {frame.icon}")
 

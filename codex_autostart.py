@@ -15,7 +15,8 @@ import traceback
 import winreg
 
 from active_session import desktop_pid_is_alive
-from app_runtime import app_directory, app_command, instance_suffix, load_config, profile_arguments, profile_directory, pythonw
+from app_runtime import (StatusPublisher, app_directory, app_command, instance_suffix, load_config,
+                         profile_arguments, profile_directory, pythonw, read_status, status_current)
 
 
 BASE = app_directory(__file__)
@@ -90,11 +91,9 @@ def start_independent():
     status_file = Path(config["state_dir"]) / "autostart-status.json"
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
-        try:
-            status = json.loads(status_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            status = {}
-        if status.get("running") and status.get("process_in_job") is False and panel_is_running(MUTEX_NAME):
+        status = read_status(status_file)
+        if (status.get("process_in_job") is False and panel_is_running(MUTEX_NAME)
+                and status_current(status, "watcher_process_id")):
             actual_pid = status["watcher_process_id"]
             try:
                 independent = not process_in_job(actual_pid)
@@ -261,9 +260,12 @@ def codex_window(preferred=None):
     user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     windows, checked = [], {}
+    visited = False
 
     @callback_type
     def visit(window, _data):
+        nonlocal visited
+        visited = True
         if not user.IsWindowVisible(window) or user.GetWindow(window, 4):
             return True
         process = wintypes.DWORD()
@@ -278,8 +280,13 @@ def codex_window(preferred=None):
                 windows.append((pid, int(window)))
         return True
 
+    ctypes.set_last_error(0)
     if not user.EnumWindows(visit, 0):
-        raise ctypes.WinError(ctypes.get_last_error())
+        error = ctypes.get_last_error()
+        # A just-created desktop can have no windows and no Win32 error.
+        if not visited and not error:
+            return None
+        raise ctypes.WinError(error)
     return preferred if preferred in windows else min(windows, default=None)
 
 
@@ -290,10 +297,48 @@ class LaunchGate:
         self.launched = False
         self.attempts = 0
         self.retry_at = 0.0
+        self.phase = "idle"
+        self.child_pid = None
+        self.started_at = 0
+        self.ever_ready = False
+        self.closing = False
+
+    def created(self, pid, now):
+        self.launched, self.phase = True, "starting"
+        self.child_pid, self.started_at, self.ever_ready = pid, now, False
+
+    def observe(self, child, status, now, other_running=False):
+        """Confirm readiness from this child's heartbeat, never Popen alone."""
+        if child is None or child.pid != self.child_pid or self.closing:
+            return None
+        code = child.poll()
+        if code is None:
+            if status_current(status, expected_pid=child.pid):
+                self.phase, self.ever_ready = "ready", True
+            elif self.ever_ready or now - self.started_at >= 15:
+                self.phase = "unconfirmed"
+            return None
+        self.child_pid = None
+        if other_running:
+            self.phase = "external"
+            return None
+        closed = (status.get("process_id") == child.pid and status.get("running") is False
+                  and status.get("close_reason") in ("user", "codex_closed"))
+        # A normal exit can occur before the first heartbeat if the user
+        # dismisses the panel immediately or the status file is locked.
+        if closed or code == 0:
+            self.phase = "dismissed"
+            return {"event": "panel_dismissed", "panel_process_id": child.pid}
+        self.launched = False
+        self.phase = "failed" if self.attempts >= 3 else "retry"
+        self.retry_at = now + 5
+        return {"event": "panel_exited" if self.ever_ready else "initialization_failed",
+                "panel_process_id": child.pid, "exit_code": code, "attempt": self.attempts}
 
     def step(self, identity, now, launch):
         if identity != self.identity:
             self.identity, self.launched, self.attempts, self.retry_at = identity, False, 0, 0.0
+            self.phase, self.child_pid = "idle", None
         if identity is None or self.launched or self.attempts >= 3 or now < self.retry_at:
             return None
         self.attempts += 1
@@ -301,8 +346,9 @@ class LaunchGate:
             pid = launch()
         except OSError as exc:
             self.retry_at = now + 5
+            self.phase = "failed" if self.attempts >= 3 else "retry"
             return {"event": "launch_failed", "error": str(exc), "attempt": self.attempts}
-        self.launched = True
+        self.created(pid, now)
         return {"event": "panel_started", "panel_process_id": pid, "codex_process_id": identity[0],
                 "codex_window": identity[1]}
 
@@ -329,6 +375,10 @@ class LifecycleGate(LaunchGate):
             if identity is None:
                 return None
         # Wait for the old process/mutex to disappear before a rapid reopen.
+        if (identity != self.identity or not self.launched) and running():
+            self.identity, self.launched, self.phase = identity, True, "external"
+            self.attempts = 0
+            return None
         return super().step(identity, now, launch)
 
 
@@ -357,7 +407,8 @@ def watch():
     state = Path(config["state_dir"])
     state.mkdir(parents=True, exist_ok=True)
     lifetime = {"parent_process_id": os.getppid(), "process_in_job": process_in_job()}
-    gate, previous, last_launch, last_close = LifecycleGate(), None, None, None
+    gate, last_launch, last_close = LifecycleGate(), None, None
+    publisher = StatusPublisher(state / "autostart-status.json")
     child = None
     from panel_control import request as panel_request
     from panel_tray import TrayIcon
@@ -372,6 +423,11 @@ def watch():
     handles = (wintypes.HANDLE * 2)(stop, wake)
 
     def tray_action(action):
+        if action in ("show", "recenter"):
+            from panel_control import allow_foreground
+            panel_status = read_status(state / "status.json")
+            if status_current(panel_status):
+                allow_foreground(panel_status.get("process_id"))
         commands.put(action)
         kernel.SetEvent(wake)
 
@@ -393,19 +449,17 @@ def watch():
         return (child is not None and child.poll() is None) or panel_is_running()
 
     def publish(status):
-        nonlocal previous
         status = {**status, **lifetime, "tray_available": bool(tray and tray.present),
-                  "tray_error": tray_error or (tray.error if tray else "")}
-        if status == previous:
-            return
-        temporary = state / "autostart-status.tmp"
-        temporary.write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(state / "autostart-status.json")
-        previous = status
+                  "panel_phase": gate.phase, "launch_attempts": gate.attempts,
+                  "tray_error": tray_error or (tray.error if tray else ""),
+                  "show_hotkey": tray.hotkey if tray else False,
+                  "hotkey_registered": bool(tray and tray.hotkey_registered),
+                  "hotkey_error": tray.hotkey_error if tray else ""}
+        publisher.publish(status)
 
     try:
         try:
-            tray = TrayIcon(tray_action)
+            tray = TrayIcon(tray_action, hotkey=config.get("show_hotkey", "Ctrl+Alt+U"))
         except Exception as exc:
             tray_error = str(exc)
         while kernel.WaitForSingleObject(stop, 0) == 258:
@@ -437,9 +491,21 @@ def watch():
                     else:
                         break
                 now = time.monotonic()
+                panel_status = read_status(state / "status.json")
                 if now >= next_scan:
                     next_scan = now + 1
                     identity = codex_window(gate.identity)
+                    if not exiting and identity and identity == gate.identity and child is not None:
+                        observed = gate.observe(child, panel_status, now, child.poll() is not None and panel_is_running())
+                        if observed:
+                            last_close = dict(observed, time=time.time())
+                        if child.poll() is not None:
+                            child = None
+                    if (not exiting and identity and not gate.closing and gate.launched and not gate.child_pid
+                            and status_current(panel_status) and panel_is_running()):
+                        gate.phase = "external"
+                    elif gate.phase == "external" and not running():
+                        gate.phase = "dismissed"
                     event = gate.step(identity, now, launch, running, request_panel_close) if not exiting else None
                     if event:
                         if event["event"] == "panel_close_requested":
@@ -450,9 +516,10 @@ def watch():
                     if gate.identity is None:
                         pending_action = None
                     elif not gate.closing:
-                        if not running():
+                        if not running() and gate.phase != "retry":
                             pid = launch()
-                            gate.launched = True
+                            gate.attempts = 1
+                            gate.created(pid, now)
                             last_launch = {"event": "panel_started", "panel_process_id": pid, "source": "tray", "time": time.time()}
                         if panel_request(pending_action):
                             pending_action = None
@@ -461,11 +528,7 @@ def watch():
                         tray_error = "面板控制入口尚未就绪，请通过启动设置重试"
                         pending_action = None
                 if tray:
-                    try:
-                        panel_status = json.loads((state / "status.json").read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        panel_status = {}
-                    if child and child.pid != panel_status.get("process_id"):
+                    if not status_current(panel_status, expected_pid=gate.child_pid):
                         panel_status = {}
                     tray.set_state({"codex_open": bool(gate.identity), "panel_running": running(),
                                     "hidden": panel_status.get("hidden", False)})
@@ -476,13 +539,15 @@ def watch():
                 publish({"running": True, "watcher_process_id": os.getpid(), "error": str(exc)})
             kernel.WaitForMultipleObjects(2, handles, False, 100 if pending_action or exiting else 1000)
     finally:
-        if tray:
-            tray.close()
-        publish({"running": False, "watcher_process_id": os.getpid(),
-                 "last_launch": last_launch, "last_close": last_close})
-        kernel.CloseHandle(stop)
-        kernel.CloseHandle(wake)
-        kernel.CloseHandle(mutex)
+        try:
+            if tray:
+                tray.close()
+            publish({"running": False, "watcher_process_id": os.getpid(),
+                     "last_launch": last_launch, "last_close": last_close})
+        finally:
+            kernel.CloseHandle(stop)
+            kernel.CloseHandle(wake)
+            kernel.CloseHandle(mutex)
 
 
 def main():

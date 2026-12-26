@@ -11,6 +11,8 @@ import math
 import os
 from pathlib import Path
 import queue
+import re
+from statistics import median
 import threading
 import time
 import tkinter as tk
@@ -19,13 +21,14 @@ import traceback
 
 from active_session import DesktopSessionFollower, Selection
 from codex_autostart import PANEL_MUTEX_NAME, PanelCloseSignal
-from generation_speed import SpeedSample, SpeedTracker, speed_label
-from app_runtime import app_command, load_config
+from generation_speed import SpeedSample, SpeedTracker, nonnegative_integer as count, speed_label
+from app_runtime import StatusPublisher, app_command, load_config
 from panel_visuals import (WindowMaterial, visual_preferences, THEMES, ICONS,
                            DEFAULT_THEME, appearance_ids)
 from panel_icons import IconImages, frame_for
 from panel_menu import ThemedMenu
-from session_cache import SessionReadCache
+from session_cache import SessionReadCache, file_rewritten
+from panel_control import reveal_window
 
 
 APP_TITLE = "Codex 实时用量"
@@ -41,10 +44,11 @@ GREEN = "#8ed6b2"
 AMBER = "#e9bf80"
 TRANSPARENT = "#010203"
 MAX_LINE = 2 * 1024 * 1024
-
-
-def count(value):
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+# A compaction can contain a multi-MiB replacement history. Only recognize
+# the outer envelope, never a marker embedded in a prompt or tool result.
+COMPACTION_HEADER = re.compile(
+    rb'^\s*\{\s*(?:(?:"timestamp"\s*:\s*"[^"\\]*"|"ordinal"\s*:\s*\d+)\s*,\s*){0,2}'
+    rb'"type"\s*:\s*"compacted"\s*[,}]')
 
 
 @dataclass(frozen=True)
@@ -64,6 +68,24 @@ class Usage:
         if values["input_tokens"] is not None and values["output_tokens"] is not None:
             values["total_tokens"] = values["input_tokens"] + values["output_tokens"]
         return cls(**values)
+
+    @classmethod
+    def complete(cls, data):
+        usage = cls.parse(data)
+        if usage.input_tokens is None or usage.output_tokens is None:
+            return None
+        if "total_tokens" in data and count(data["total_tokens"]) != usage.total_tokens:
+            return None
+        for key, limit in (("cached_input_tokens", usage.input_tokens),
+                           ("reasoning_output_tokens", usage.output_tokens)):
+            if key in data and (count(data[key]) is None or data[key] > limit):
+                return None
+        return usage
+
+    def plus(self, other):
+        def add(a, b):
+            return a + b if a is not None and b is not None else None
+        return Usage(*(add(getattr(self, k), getattr(other, k)) for k in self.__dataclass_fields__))
 
     @property
     def cache_rate(self):
@@ -95,6 +117,34 @@ class Snapshot:
     error: str = ""
     message: str = ""
     skipped: int = 0
+    oversized: int = 0
+    malformed: int = 0
+    pending_line: bool = False
+    missing_file: bool = False
+    error_kind: str = ""
+    source: str = "log"
+    last_source: str = ""
+    last_timestamp: str = ""
+    total_pending: bool = False
+    turn: Usage = field(default_factory=Usage)
+    turn_source: str = ""
+    turn_timestamp: str = ""
+    context_used: int | None = None
+    context_limit: int | None = None
+    context_timestamp: str = ""
+    compactions: int | None = None
+    turn_compactions: int | None = None
+    recent_rates: tuple = ()
+
+    @property
+    def median_rate(self):
+        return median(self.recent_rates) if len(self.recent_rates) >= 3 else None
+
+    @property
+    def context_percent(self):
+        if self.context_used is not None and self.context_limit:
+            return 100.0 * self.context_used / self.context_limit
+        return None
 
 
 class LogTailer:
@@ -108,11 +158,18 @@ class LogTailer:
         self.offset = 0
         self.pending = b""
         self.discarding = False
+        self.discard_compaction = False
+        self.turn_started = False
+        self.turn_gap = False
+        self.after_compaction = False
+        self.settled_in_turn = False
+        self.prior_rates = ()
         self.identity = None
         self.snapshot = Snapshot()
         self.speed_tracker = SpeedTracker()
         self.prefix = self.boundary = b""
         self.file_stamp = None
+        self.verify_at = 0
 
     def can_resume(self):
         """Reject replaced/truncated/rewritten logs before exposing a cached snapshot."""
@@ -132,39 +189,125 @@ class LogTailer:
         except OSError:
             return False
 
+    def compacted(self):
+        s = self.snapshot
+        s.compactions = (s.compactions or 0) + 1
+        if self.turn_started:
+            s.turn_compactions += 1
+        self.after_compaction = True
+        s.context_used, s.context_timestamp = None, ""
+
+    def settle(self, payload, stamp):
+        s = self.snapshot
+        call = Usage.complete(payload.get("usage"))
+        self.settled_in_turn = call is not None
+        turn = Usage.complete(payload.get("turn_token_usage"))
+        if call is not None:
+            s.last, s.last_timestamp, s.last_source = call, stamp, "usage"
+            s.has_usage = s.total_pending = True
+        else:
+            # Do not combine the previous call with the new timing window.
+            s.last, s.last_timestamp, s.last_source = Usage(), "", ""
+            s.speed = self.speed_tracker.sample = SpeedSample()
+            s.total_pending = False
+            self.turn_gap = True
+        if turn is not None:
+            s.turn, s.turn_source = turn, "turn_token_usage"
+            self.turn_gap = False
+        elif self.turn_started and not self.turn_gap:
+            s.turn = call if s.turn.total_tokens is None else s.turn.plus(call)
+            s.turn_source = "calls"
+        else:
+            s.turn, s.turn_source = Usage(), ""
+        s.turn_timestamp = stamp if s.turn_source else ""
+
+    def accept_count(self, info, stamp):
+        s = self.snapshot
+        total = Usage.parse(info.get("total_token_usage"))
+        raw = info.get("last_token_usage")
+        call = Usage.complete(raw)
+        raw_total = count(raw.get("total_tokens")) if isinstance(raw, dict) else None
+        # After compaction the context snapshot can have zero input/output,
+        # positive raw total and unchanged cumulative usage. It is not a call.
+        context_only = (raw_total and raw.get("input_tokens") == raw.get("output_tokens") == 0
+                        and (self.after_compaction or total == s.total))
+        limit = count(info.get("model_context_window"))
+        if "model_context_window" in info:
+            s.context_limit = limit or None
+        if call is not None or context_only:
+            s.context_used = raw_total if raw_total is not None else call.total_tokens
+            s.context_timestamp = stamp
+            self.after_compaction = False
+        if total.total_tokens is not None:
+            # Only this cumulative snapshot agrees with the desktop index.
+            s.total, s.timestamp, s.has_usage = total, stamp, True
+            if context_only or call is None or call == s.last:
+                s.total_pending = False
+        if call is not None and not s.total_pending and not self.settled_in_turn:
+            s.last, s.last_timestamp, s.last_source = call, stamp, "token_count"
+            s.has_usage = True
+            s.speed = self.speed_tracker.sample = SpeedSample()
+
     def accept(self, record):
-        self.speed_tracker.accept(record)
-        self.snapshot.speed = self.speed_tracker.sample
         if not isinstance(record, dict):
+            return
+        kind = record.get("type")
+        if kind == "compacted":
+            self.compacted()
             return
         payload = record.get("payload")
         if not isinstance(payload, dict):
             return
-        if record.get("type") == "session_meta":
-            self.snapshot.session_id = str(payload.get("id", ""))
-            return
-        if record.get("type") != "event_msg":
-            return
+        s = self.snapshot
         event = payload.get("type")
-        if event == "task_started":
-            self.snapshot.active = True
-        elif event in ("task_complete", "turn_aborted", "task_failed"):
-            self.snapshot.active = False
-        elif event == "token_count":
-            info = payload.get("info")
-            if not isinstance(info, dict):
-                return
-            # Codex emits cumulative snapshots, sometimes more than once.
-            # Replace, never sum these values; missing usage is not zero usage.
-            total = info.get("total_token_usage")
-            last = info.get("last_token_usage")
-            if isinstance(total, dict):
-                self.snapshot.total = Usage.parse(total)
-            if isinstance(last, dict):
-                self.snapshot.last = Usage.parse(last)
-            if isinstance(total, dict) or isinstance(last, dict):
-                self.snapshot.has_usage = True
-                self.snapshot.timestamp = str(record.get("timestamp", ""))
+        if payload.get("thread_id") and s.session_id and payload["thread_id"] != s.session_id:
+            return
+        if (event != "task_started" and payload.get("turn_id") and self.speed_tracker.turn_id
+                and payload["turn_id"] != self.speed_tracker.turn_id):
+            return
+        previous_speed = s.speed
+        accepted = self.speed_tracker.accept(record)
+        s.speed = self.speed_tracker.sample
+        stamp = str(record.get("timestamp") or "")
+        if kind == "session_meta":
+            s.session_id = self.speed_tracker.session_id
+            s.compactions = s.compactions or 0
+        elif kind == "token_usage_record" and accepted:
+            if not s.session_id and isinstance(payload.get("thread_id"), str):
+                s.session_id = self.speed_tracker.session_id = payload["thread_id"]
+            self.prior_rates = s.recent_rates
+            self.settle(payload, stamp)
+        elif kind == "event_msg":
+            if event == "task_started" and accepted:
+                s.active = self.turn_started = True
+                s.turn, s.turn_source, s.turn_timestamp = Usage(), "", ""
+                self.turn_gap = False
+                self.settled_in_turn = False
+                self.prior_rates = s.recent_rates = ()
+                s.compactions, s.turn_compactions = s.compactions or 0, 0
+                limit = count(payload.get("model_context_window"))
+                if limit and limit != s.context_limit:
+                    s.context_used, s.context_timestamp = None, ""
+                    s.context_limit = limit
+            elif event in ("task_complete", "turn_aborted", "task_failed"):
+                s.active = False
+            elif event == "token_count" and isinstance(payload.get("info"), dict):
+                self.accept_count(payload["info"], stamp)
+        if s.speed is not previous_speed:
+            # A tool can finish after settlement. Re-evaluate the current sample
+            # without adding it twice or retaining it once flagged as overlapping.
+            s.recent_rates = self.prior_rates
+            if not s.speed.warning:
+                s.recent_rates = (*self.prior_rates, s.speed.tokens_per_second)[-5:]
+
+    def oversized(self, line, complete):
+        self.snapshot.skipped += 1
+        self.snapshot.oversized += 1
+        if COMPACTION_HEADER.match(line[:512]):
+            if complete:
+                self.compacted()
+            else:
+                self.discard_compaction = True
 
     def consume(self, data):
         if self.discarding:
@@ -173,52 +316,76 @@ class LogTailer:
                 return
             data = data[newline + 1:]
             self.discarding = False
+            if self.discard_compaction:
+                self.compacted()
+                self.discard_compaction = False
         lines = (self.pending + data).split(b"\n")
         self.pending = lines.pop()
         for line in lines:
             if not line.strip():
                 continue
             if len(line) > MAX_LINE:
-                self.snapshot.skipped += 1
+                self.oversized(line, True)
                 continue
             try:
-                self.accept(json.loads(line))
-            except (ValueError, UnicodeError):
+                record = json.loads(line)
+            except (ValueError, UnicodeError, RecursionError):
                 self.snapshot.skipped += 1
+                self.snapshot.malformed += 1
+                continue
+            self.accept(record)
         if len(self.pending) > MAX_LINE:
+            self.oversized(self.pending, False)
             self.pending = b""
             self.discarding = True
-            self.snapshot.skipped += 1
+        self.snapshot.pending_line = bool(self.pending or self.discarding)
 
     def poll(self, byte_budget=4 * 1024 * 1024):
         try:
             with self.path.open("rb") as stream:
                 stat = os.fstat(stream.fileno())
                 identity = (stat.st_dev, stat.st_ino)
-                if self.identity is not None and (identity != self.identity or stat.st_size < self.offset):
+                now = time.monotonic()
+                if self.identity is not None and (identity != self.identity or stat.st_size < self.offset
+                        or file_rewritten(stream, stat, self.file_stamp, self.offset, self.prefix, self.boundary,
+                                          now >= self.verify_at)):
                     self.reset()
+                if now >= self.verify_at:
+                    self.verify_at = now + 15
                 self.identity = identity
+                self.snapshot.missing_file = False
+                self.snapshot.error_kind = ""
+                if self.offset == stat.st_size:
+                    self.snapshot.loading, self.snapshot.error = False, ""
+                    self.file_stamp = (stat.st_size, stat.st_mtime_ns)
+                    return self.snapshot
                 if self.offset == 0:
+                    stream.seek(0)
                     header = stream.read(32)
                     if header.startswith(b"%TSD-Header-"):
                         self.snapshot.error = "日志受 TSD 保护，无法通过此面板读取"
+                        self.snapshot.error_kind = "protected"
                         self.snapshot.loading = False
                         return self.snapshot
                 stream.seek(self.offset)
-                data = stream.read(byte_budget)
+                data = stream.read(min(stat.st_size - self.offset, byte_budget))
                 if self.offset < 512:
-                    self.prefix = (self.prefix + data)[:512]
-                self.boundary = (self.boundary + data)[-512:]
+                    self.prefix = (self.prefix + data[:512])[:512]
+                self.boundary = (self.boundary + data[-512:])[-512:]
                 self.offset = stream.tell()
                 self.consume(data)
                 after = os.fstat(stream.fileno())
                 self.snapshot.loading = self.offset < after.st_size
-                self.file_stamp = (after.st_size, after.st_mtime_ns)
+                self.file_stamp = (stat.st_size, stat.st_mtime_ns)
                 self.snapshot.error = ""
         except FileNotFoundError:
+            self.snapshot.missing_file = True
+            self.snapshot.error_kind = "FileNotFoundError"
             self.snapshot.error = "日志暂不可用，请检查会话或文件位置"
             self.snapshot.loading = False
         except OSError as exc:
+            self.snapshot.missing_file = False
+            self.snapshot.error_kind = type(exc).__name__
             self.snapshot.error = f"日志读取失败：{exc.strerror or type(exc).__name__}"
             self.snapshot.loading = False
         return self.snapshot
@@ -253,7 +420,7 @@ def timestamp_label(value):
         return "—（尚无用量记录）"
     try:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
-    except ValueError:
+    except (ValueError, OverflowError, OSError, AttributeError, TypeError):
         return "—（记录时间格式未知）"
 
 
@@ -283,6 +450,10 @@ def display_state(snapshot, following=False, selection=None):
     if snapshot.loading:
         return "读取中", snapshot.message or "正在读取本地历史记录，已读取的统计可能尚不完整", MUTED
     if following and selection is not None and not selection.path:
+        if selection.lookup == "index":
+            return "索引累计", selection.message, AMBER
+        if selection.lookup == "missing":
+            return "缺少日志", selection.message, AMBER
         label = "等待统计" if selection.session_id else "等待会话"
         return label, selection.message, MUTED
     if snapshot.active:
@@ -304,9 +475,9 @@ def read_titles(root):
             for line in stream:
                 try:
                     item = json.loads(line)
-                    if isinstance(item, dict) and item.get("id"):
-                        titles[str(item["id"])] = str(item.get("thread_name", ""))
-                except (ValueError, UnicodeError):
+                    if isinstance(item, dict) and item.get("id") and isinstance(item.get("thread_name"), str):
+                        titles[str(item["id"])] = item["thread_name"]
+                except (ValueError, UnicodeError, RecursionError):
                     continue
     except OSError:
         pass
@@ -415,7 +586,11 @@ class UsagePanel:
     theme = THEMES[DEFAULT_THEME]
     WIDTH = 912
     BAR_HEIGHT = 56
-    EXPANDED_HEIGHT = 372
+    DETAIL_WIDTH = 604
+    EXPANDED_HEIGHT = 322
+    MORE_HEIGHT = 116
+    MINI_WIDTH = 360
+    MINI_HEIGHT = 34
     MIN_ZOOM = 0.8
     MAX_ZOOM = 2.0
     RESIZE_CURSORS = {"n": "size_ns", "s": "size_ns", "e": "size_we", "w": "size_we",
@@ -431,8 +606,6 @@ class UsagePanel:
         self.save_notice = self.save_notice_job = None
         self.active_popup = None
         self.last_action = ""
-        self.reported_at = ""
-        self.heartbeat_at = 0
         self.reader_health = {}
         self.health_lock = threading.Lock()
         self.read_cache = SessionReadCache()
@@ -441,19 +614,37 @@ class UsagePanel:
         self.config = config
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.publisher = StatusPublisher(self.state_dir / "status.json")
+        self.invalid_settings = []
+        self.settings_backup = None
+        self.settings_unreadable = False
         self.saved = self.load_settings()
         self.follow_enabled = session_override is None and config.get("auto_follow", True)
         default_path = session_override or self.saved.get("session") or config["default_session"]
         self.path = Path(default_path)
         self.sessions_root = Path(config["sessions_root"])
-        self.titles = read_titles(self.sessions_root)
+        self.titles = {}
+        self.title_stamp = None
+        self.check_titles_at = 0
+        self.title_queue = queue.SimpleQueue()
+        self.rejected_paths = queue.SimpleQueue()
         self.mode = self.saved.get("mode", "total")
         if self.mode not in ("total", "last"):
             self.mode = "total"
         self.theme_id, self.icon = appearance_ids(self.saved.get("theme"), self.saved.get("icon"))
         self.theme = THEMES[self.theme_id]
         self.topmost = bool(self.saved.get("topmost", True))
+        self.layout = "standard" if self.saved.get("layout") == "standard" else "mini"
+        self.background_style = self.saved.get("background_style", "clear")
+        if self.background_style not in ("clear", "glass", "solid"):
+            self.background_style = "clear"
+        opacity = self.saved.get("background_opacity", 55)
+        self.background_opacity = max(40, min(80, round(opacity))) if type(opacity) in (int, float) and math.isfinite(opacity) else 55
+        self.hover_deepen = self.saved.get("hover_deepen", True) is not False
+        self.pointer_inside = False
+        self.material_update_job = None
         self.expanded = False
+        self.extra_details = False
         self.snapshot = Snapshot()
         self.stop = threading.Event()
         self.queue = queue.Queue(maxsize=2)
@@ -463,15 +654,18 @@ class UsagePanel:
         self.worker = self.follow_worker = None
         self.reader_errors = {}
         self.reader_log_lock = threading.Lock()
-        self.last_status = None
         self.generation = 0
         self.closed = False
         self.tooltip = None
         self.tooltip_job = None
         self.hovered_tag = None
         self.hints = {}
+        self.actions = {}
+        self.bound_hints = set()
+        self.bound_actions = set()
         self.button_fills = {}
         self.copy_until = 0
+        self.copy_redacted = False
         self.scope_menu = None
         self.appearance_menus = {}
         self.context_popup = None
@@ -480,6 +674,9 @@ class UsagePanel:
         self.scope_variable = tk.StringVar(root, value=self.mode)
         self.theme_variable = tk.StringVar(root, value=self.theme_id)
         self.icon_variable = tk.StringVar(root, value=self.icon)
+        self.layout_variable = tk.StringVar(root, value=self.layout)
+        self.background_variable = tk.StringVar(root, value=self.background_style)
+        self.opacity_variable = tk.IntVar(root, value=self.background_opacity)
         self.fonts = {}
         self.poll_job = None
         self.animation_job = None
@@ -498,7 +695,10 @@ class UsagePanel:
             zoom = float(self.saved.get("zoom", 1.0))
         except (TypeError, ValueError):
             zoom = 1.0
-        self.zoom = max(self.MIN_ZOOM, min(zoom, self.MAX_ZOOM)) if math.isfinite(zoom) else 1.0
+        self.standard_zoom = max(self.MIN_ZOOM, min(zoom, self.MAX_ZOOM)) if math.isfinite(zoom) else 1.0
+        mini_zoom = self.saved.get("mini_zoom", 1.0)
+        self.mini_zoom = max(1.0, min(mini_zoom, self.MAX_ZOOM)) if type(mini_zoom) in (int, float) and math.isfinite(mini_zoom) else 1.0
+        self.zoom = self.mini_zoom if self.layout == "mini" else self.standard_zoom
         root.withdraw()
         root.title(APP_TITLE)
         root.configure(bg=TRANSPARENT)
@@ -511,7 +711,7 @@ class UsagePanel:
         self.canvas = tk.Canvas(root, bg=TRANSPARENT, highlightthickness=0, bd=0)
         self.canvas.pack(fill="both", expand=True)
         left, top, right, bottom = work_area(root)
-        width, height = self.px(self.WIDTH), self.px(self.BAR_HEIGHT)
+        width, height = self.px(self.view_width), self.px(self.view_height)
         x = int(self.saved.get("x", right - width - self.px(24)))
         y = int(self.saved.get("y", bottom - height - self.px(24)))
         self.compact_position = (x, y)
@@ -524,6 +724,8 @@ class UsagePanel:
         self.canvas.bind("<ButtonRelease-1>", self.drag_end)
         self.canvas.bind("<Motion>", self.pointer_motion)
         self.canvas.bind("<Button-3>", self.context_menu)
+        self.canvas.bind("<Enter>", lambda _e: self.set_pointer_inside(True))
+        self.canvas.bind("<Leave>", lambda _e: self.set_pointer_inside(False))
         self.render()
         root.deiconify()
         root.update_idletasks()
@@ -541,18 +743,40 @@ class UsagePanel:
     def px(self, value):
         return int(round(value * self.scale))
 
+    @property
+    def mini(self):
+        return getattr(self, "layout", "standard") == "mini" and not self.expanded
+
+    @property
+    def view_width(self):
+        if self.expanded:
+            return self.DETAIL_WIDTH
+        return self.MINI_WIDTH if self.mini else self.WIDTH
+
+    @property
+    def view_height(self):
+        if self.expanded:
+            return self.EXPANDED_HEIGHT + (self.MORE_HEIGHT if self.extra_details else 0)
+        return self.MINI_HEIGHT if self.mini else self.BAR_HEIGHT
+
+    @property
+    def minimum_zoom(self):
+        return 1.0 if getattr(self, "layout", "standard") == "mini" else self.MIN_ZOOM
+
     def limited_scale(self, scale, area):
         left, top, right, bottom = area
-        # Both views must fit at the same zoom, so expanding never clips controls.
+        # Mini users need not reserve the entire standard bar's width.
+        width = self.DETAIL_WIDTH if self.layout == "mini" else self.WIDTH
+        height = max(self.EXPANDED_HEIGHT, self.view_height)
         maximum = min(self.dpi_scale * self.MAX_ZOOM,
-                      (right - left) / self.WIDTH, (bottom - top) / self.EXPANDED_HEIGHT)
-        minimum = min(self.dpi_scale * self.MIN_ZOOM, maximum)
+                      (right - left) / width, (bottom - top) / height)
+        minimum = min(self.dpi_scale * self.minimum_zoom, maximum)
         return max(minimum, min(scale, maximum))
 
     def place_window(self, x, y, scale=None, area=None):
-        height = self.EXPANDED_HEIGHT if self.expanded else self.BAR_HEIGHT
+        height = self.view_height
         if area is None:
-            area = work_area(self.root, (int(x), int(y), int(x) + self.px(self.WIDTH), int(y) + self.px(height)))
+            area = work_area(self.root, (int(x), int(y), int(x) + self.px(self.view_width), int(y) + self.px(height)))
         if scale is None:
             scale = self.dpi_scale * self.zoom if area != self.last_work_area else self.scale
         scale = self.limited_scale(scale, area)
@@ -560,7 +784,7 @@ class UsagePanel:
         if scaled:
             self.scale = scale
             self.fonts.clear()
-        width, height = self.px(self.WIDTH), self.px(height)
+        width, height = self.px(self.view_width), self.px(height)
         x, y = clamp_position(x, y, width, height, area)
         target = (x, y, width, height)
         current = (self.root.winfo_x(), self.root.winfo_y(), self.root.winfo_width(), self.root.winfo_height())
@@ -573,7 +797,8 @@ class UsagePanel:
             self.material.resize(width, height, max(4, self.px(10)))
         self.last_work_area = area
         anchor = self.compact_position if self.expanded else (x, y)
-        self.compact_position = clamp_position(*anchor, width, self.px(self.BAR_HEIGHT), area)
+        compact_width, compact_height = (self.MINI_WIDTH, self.MINI_HEIGHT) if self.layout == "mini" else (self.WIDTH, self.BAR_HEIGHT)
+        self.compact_position = clamp_position(*anchor, self.px(compact_width), self.px(compact_height), area)
         return target != current or scaled
 
     def ensure_visible(self):
@@ -584,7 +809,7 @@ class UsagePanel:
             self.save_settings()
 
     def resize_edge(self, x, y):
-        width, height = self.px(self.WIDTH), self.px(self.EXPANDED_HEIGHT if self.expanded else self.BAR_HEIGHT)
+        width, height = self.px(self.view_width), self.px(self.view_height)
         margin, corner = max(4, self.px(5)), max(8, self.px(10))
         if not (0 <= x <= width and 0 <= y <= height):
             return ""
@@ -623,9 +848,9 @@ class UsagePanel:
         if key not in self.fonts:
             # Keep type legible at minimum zoom; only an undersized work area can
             # lower the DPI floor so the complete panel still remains reachable.
-            floor_dpi = min(self.dpi_scale, self.scale / self.MIN_ZOOM)
+            floor_dpi = min(self.dpi_scale, self.scale / self.minimum_zoom)
             pixels = max(self.px(size), round((16 if size >= 15 else 12) * floor_dpi))
-            self.fonts[key] = tkfont.Font(family="Consolas" if mono else "Microsoft YaHei UI",
+            self.fonts[key] = tkfont.Font(root=self.root, family="Consolas" if mono else "Microsoft YaHei UI",
                                           size=-pixels, weight="bold" if bold else "normal")
         return self.fonts[key]
 
@@ -646,19 +871,37 @@ class UsagePanel:
 
     def ellipsis(self, value, width, size=12, bold=False):
         font = self.font(size, bold)
-        if font.measure(value) <= self.px(width):
+        value = " ".join(value.splitlines())
+        pixels = self.px(width)
+        if font.measure(value) <= pixels:
             return value
-        while value and font.measure(value + "…") > self.px(width):
-            value = value[:-1]
-        return value + "…"
+        # Tk measures the whole string on every call. Long titles used to
+        # require hundreds of measurements for every expanded redraw.
+        low, high = 0, len(value)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if font.measure(value[:mid] + "…") <= pixels:
+                low = mid
+            else:
+                high = mid - 1
+        return value[:low] + "…"
 
     @property
     def scope_label(self):
+        if self.mode == "total" and self.snapshot.source == "index":
+            return "索引累计"
         return "会话累计" if self.mode == "total" else "最近调用"
 
     @property
     def current_usage(self):
         return self.snapshot.total if self.mode == "total" else self.snapshot.last
+
+    @property
+    def usage_timestamp(self):
+        s = self.snapshot
+        if self.mode == "last":
+            return s.last_timestamp or (s.timestamp if s.last.total_tokens is not None else "")
+        return s.timestamp
 
     def state(self):
         state, reason, color = display_state(self.snapshot, self.follow_enabled, self.follow_selection)
@@ -680,6 +923,11 @@ class UsagePanel:
     def usage_hint(self):
         usage = self.current_usage
         state, reason, _ = self.state()
+        if self.snapshot.source == "index":
+            return ("索引累计（非实时）\n" + reason + "\n会话累计 " +
+                    exact(self.snapshot.total.total_tokens) + " tokens\n最近调用、分项和计时暂不可用")
+        if self.snapshot.total_pending:
+            reason = "调用已结算，累计待更新\n" + reason
         return (f"统计范围：{self.scope_label}（同时影响用量和缓存命中率）\n"
                 f"输入 {exact(usage.input_tokens)} + 输出 {exact(usage.output_tokens)} = {exact(usage.total_tokens)} tokens\n"
                 "K = 1,000，M = 1,000,000，B = 1,000,000,000\n"
@@ -696,11 +944,36 @@ class UsagePanel:
 
     def speed_hint(self):
         sample = self.snapshot.speed
-        detail = ("—：等待本轮调用结算及完整生成时间；旧日志可能缺少计时记录"
+        detail = ("等待本轮调用结算及完整生成时间，旧日志可能缺少计时记录"
                   if sample.tokens_per_second is None else
                   f"输出 {exact(sample.output_tokens)} tokens ÷ {sample.duration_ms / 1000:.3f} 秒")
+        if sample.warning and sample.tokens_per_second is not None:
+            detail += f"\n{sample.warning}，请谨慎参考"
         return ("速度始终表示本轮最近一次已结算调用的平均生成速度，不随统计范围切换\n" + detail +
-                "\n含推理和工具参数输出；不计工具执行等待\n≈ 为本地记录估算，非逐 token 瞬时速度")
+                "\n包含推理和工具参数输出。按本地可见的生成时段估算，工具并发或计时缺失会影响结果。")
+
+    def turn_hint(self):
+        s = self.snapshot
+        source = {"calls": "按本轮已去重的调用相加", "turn_token_usage": "取日志中的本轮累计"}.get(
+            s.turn_source, "等待有效的本轮结算记录")
+        return (f"本轮用量 {exact(s.turn.total_tokens)} tokens\n"
+                f"输入 {exact(s.turn.input_tokens)}（缓存 {exact(s.turn.cached_input_tokens)}）"
+                f" + 输出 {exact(s.turn.output_tokens)}（推理 {exact(s.turn.reasoning_output_tokens)}）\n"
+                f"{source}，新一轮开始后重置。结束或中止后保留本轮结果。\n"
+                f"本轮记录时间 {timestamp_label(s.turn_timestamp)}")
+
+    def context_hint(self):
+        s = self.snapshot
+        return (f"上下文占用估算 {exact(s.context_used)} / {exact(s.context_limit)} tokens\n"
+                "取最近一次上下文快照的总量和模型窗口。压缩后以新快照为准。\n"
+                "生成、工具执行或等待结算时可能滞后。缺少窗口或用量时不计算比例。\n"
+                f"快照时间 {timestamp_label(s.context_timestamp)}")
+
+    def compaction_hint(self):
+        s = self.snapshot
+        return (f"本轮压缩 {exact(s.turn_compactions)} 次，当前会话 {exact(s.compactions)} 次\n"
+                "按当前日志中完整写入的 compacted 记录计数。上下文占用下降本身不计次。\n"
+                "历史日志不全时，次数只覆盖本地可读取的部分。")
 
     def method_hint(self):
         interval = max(0.25, float(self.config.get("refresh_ms", 1000)) / 1000)
@@ -713,27 +986,38 @@ class UsagePanel:
     def call_summary(self):
         sample = self.snapshot.speed
         duration = "—" if sample.tokens_per_second is None else f"{sample.duration_ms / 1000:.2f} 秒"
-        return f"最近调用：{speed_label(sample)} tok/s · 输出 {exact(sample.output_tokens)} · 耗时 {duration}"
+        warning = f" · {sample.warning}" if sample.warning else ""
+        output = self.snapshot.last.output_tokens if sample.output_tokens is None else sample.output_tokens
+        recent = self.snapshot.median_rate
+        reference = f" · 本轮近 {len(self.snapshot.recent_rates)} 次有效均速中位数 ≈{recent:.1f} tok/s" if recent is not None else ""
+        return f"最近调用：{speed_label(sample)} tok/s · 输出 {exact(output)} · 耗时 {duration}{warning}{reference}"
 
-    def hint(self, tag, help_text, clickable=False):
+    def hint(self, tag, help_text):
         self.hints[tag] = help_text
-        self.canvas.tag_bind(tag, "<Enter>", lambda e: self.hover(e, tag, clickable))
-        self.canvas.tag_bind(tag, "<Leave>", self.hide_tooltip)
+        # Tk keeps Python callbacks alive after delete("all"). Bind each tag
+        # once and dispatch through the current render's help and action maps.
+        if tag not in self.bound_hints:
+            self.canvas.tag_bind(tag, "<Enter>", lambda e: self.hover(e, tag, tag in self.actions))
+            self.canvas.tag_bind(tag, "<Leave>", self.hide_tooltip)
+            self.bound_hints.add(tag)
 
     def action(self, tag, callback, help_text):
         # A press-time redraw removes Canvas's current item before drag_start runs.
         # Activate on release so a bottom-edge expansion cannot become a drag anchor.
-        self.canvas.tag_bind(tag, "<ButtonPress-1>", lambda e: self.press_action(tag, e))
-        self.canvas.tag_bind(tag, "<ButtonRelease-1>", lambda _e: self.release_action(tag, callback))
-        self.hint(tag, help_text, True)
+        self.actions[tag] = callback
+        if tag not in self.bound_actions:
+            self.canvas.tag_bind(tag, "<ButtonPress-1>", lambda e: self.press_action(tag, e))
+            self.canvas.tag_bind(tag, "<ButtonRelease-1>", lambda _e: self.release_action(tag))
+            self.bound_actions.add(tag)
+        self.hint(tag, help_text)
 
     def press_action(self, tag, event):
         self.pressed_action = None if self.resize_edge(event.x, event.y) else tag
 
-    def release_action(self, tag, callback):
+    def release_action(self, tag):
         pressed, self.pressed_action = self.pressed_action, None
-        if pressed == tag and not self.drag_origin and not self.resize_origin:
-            callback()
+        if pressed == tag and tag in self.actions and not self.drag_origin and not self.resize_origin:
+            self.actions[tag]()
 
     def hitbox(self, x1, x2, tag, y1=8, y2=48, selected=False):
         fill = self.theme.selected if selected else self.background
@@ -753,14 +1037,25 @@ class UsagePanel:
         return label
 
     def render(self):
+        if self.hidden:
+            return
         self.hide_tooltip()
         self.hints.clear()
+        self.actions.clear()
         self.button_fills.clear()
         c = self.canvas
         c.delete("all")
-        height = self.EXPANDED_HEIGHT if self.expanded else self.BAR_HEIGHT
-        self.rounded(1, 1, self.WIDTH-1, height-1, 12, self.background, self.theme.border)
-        self.line(14, 2, self.WIDTH-14, 2, self.theme.border)
+        height = self.view_height
+        self.rounded(1, 1, self.view_width-1, height-1, 10 if self.mini else 12, self.background, self.theme.border)
+        self.line(14, 2, self.view_width-14, 2, self.theme.border)
+        if self.mini:
+            self.draw_mini()
+            self.finish_render(height)
+            return
+        if self.expanded:
+            self.draw_details(self.current_usage)
+            self.finish_render(height)
+            return
         usage, rate = self.current_usage, self.current_usage.cache_rate
         state, reason, state_color = self.state()
         self.draw_icon()
@@ -791,29 +1086,26 @@ class UsagePanel:
         self.text(743, 28, badge, self.theme.accent if following or not self.follow_enabled else self.theme.muted,
                   12, anchor="center", tags=("follow",))
         self.hint("follow", self.follow_hint)
-        self.hitbox(790, 820, "pin", selected=self.topmost)
+        self.draw_window_controls(805, 28)
+        self.finish_render(height)
+
+    def draw_window_controls(self, x, y):
+        self.hitbox(x-15, x+15, "pin", y-15, y+15, selected=self.topmost)
         pin_color = self.theme.accent if self.topmost else self.theme.muted
-        self.line(800, 21, 810, 21, pin_color, 1, ("button", "pin"))
-        self.line(802, 21, 802, 27, pin_color, 1, ("button", "pin"))
-        self.line(808, 21, 808, 27, pin_color, 1, ("button", "pin"))
-        self.line(800, 28, 810, 28, pin_color, 1, ("button", "pin"))
-        self.line(805, 28, 805, 35, pin_color, 1, ("button", "pin"))
+        for x1, y1, x2, y2 in ((-5, -7, 5, -7), (-3, -7, -3, -1), (3, -7, 3, -1),
+                               (-5, 0, 5, 0), (0, 0, 0, 7)):
+            self.line(x+x1, y+y1, x+x2, y+y2, pin_color, 1, ("button", "pin"))
         self.action("pin", self.toggle_topmost, "置顶已开启，点击取消" if self.topmost else "点击保持面板置顶")
-        self.hitbox(826, 866, "details")
-        self.text(846, 28, "收起" if self.expanded else "明细", self.theme.text, 12, anchor="center", tags=("button", "details"))
+        self.hitbox(x+19, x+61, "details", y-15, y+15)
+        self.text(x+40, y, "收起" if self.expanded else "明细", self.theme.text, 12, anchor="center", tags=("button", "details"))
         self.action("details", lambda: self.set_expanded(not self.expanded), "展开或收起精确用量；Esc 可收起")
-        self.hitbox(872, 904, "close")
-        self.line(884, 24, 892, 32, self.theme.muted, tags=("button", "close"))
-        self.line(892, 24, 884, 32, self.theme.muted, tags=("button", "close"))
+        self.hitbox(x+65, x+95, "close", y-15, y+15)
+        self.line(x+76, y-4, x+84, y+4, self.theme.muted, tags=("button", "close"))
+        self.line(x+84, y-4, x+76, y+4, self.theme.muted, tags=("button", "close"))
         self.action("close", self.close, "关闭统计面板")
-        if self.expanded:
-            first = c.find_all()[-1]
-            self.draw_details(usage)
-            for item in c.find_all():
-                if item > first:
-                    c.move(item, 0, self.px(8))
-        self.line(self.WIDTH - 13, height - 4, self.WIDTH - 4, height - 13, self.theme.muted, tags=("resize_grip",))
-        self.line(self.WIDTH - 8, height - 4, self.WIDTH - 4, height - 8, self.theme.muted, tags=("resize_grip",))
+
+    def finish_render(self, height):
+        self.line(self.view_width - 8, height - 3, self.view_width - 3, height - 8, self.theme.muted, tags=("resize_grip",))
         if self.resize_origin:
             self.canvas.configure(cursor=self.RESIZE_CURSORS[self.resize_origin[0]])
         if self.active_popup:
@@ -821,11 +1113,42 @@ class UsagePanel:
             # Restore menu order after pending drawing, without taking focus.
             self.active_popup.schedule_restack()
 
+    def draw_mini(self):
+        self.canvas.create_image(self.px(4), self.px(6), anchor="nw", tags=("state", "status_icon"))
+        self.icon_frame = None
+        self.update_icon()
+        self.hint("state", self.follow_hint)
+        self.text(32, 17, "均速", self.theme.muted, 12, tags=("speed",))
+        sample = self.snapshot.speed
+        speed = self.metric_label(speed_label(sample), sample.tokens_per_second, 60, "≈")
+        self.number(118, 17, speed, 60, self.theme.warning if sample.warning and sample.output_tokens is not None
+                    else self.theme.accent, 16, True, ("speed", "speed_value"))
+        self.text(122, 17, "tok/s", self.theme.muted, 11, tags=("speed",))
+        self.hint("speed", self.speed_hint)
+        self.line(159, 9, 159, 25)
+        self.hitbox(163, 242, "scope", 4, 30)
+        scope = ("索" if self.snapshot.source == "index" else "总") if self.mode == "total" else "次"
+        self.text(167, 17, scope, self.theme.warning if scope == "索" or self.snapshot.total_pending
+                  else self.theme.muted, 12, tags=("button", "scope"))
+        usage = self.current_usage
+        label = self.metric_label(compact(usage.total_tokens), usage.total_tokens, 54)
+        self.number(238, 17, label, 54, self.theme.accent, 14, True, ("button", "scope", "tokens", "compact_total"))
+        self.action("scope", self.open_scope_menu, lambda: self.usage_hint() + "\n点击选择范围。总 = 会话累计，次 = 最近调用，索 = 索引累计")
+        self.line(244, 9, 244, 25)
+        self.text(249, 17, "缓", self.theme.muted, 12, tags=("cache",))
+        rate = usage.cache_rate
+        self.number(315, 17, "—" if rate is None else f"{rate:.1f}%", 51, self.theme.success, 14, True, ("cache", "cache_rate"))
+        self.hint("cache", self.cache_hint)
+        self.hitbox(323, 354, "more", 4, 30)
+        self.text(338, 16, "⋯", self.theme.accent if self.topmost else self.theme.muted, 18, anchor="center", tags=("button", "more"))
+        self.action("more", self.context_menu, "明细、置顶、布局与背景设置；也可右键打开菜单")
+
     def draw_speed(self):
         self.text(76, 28, "均速", self.theme.muted, 12, tags=("speed",))
         speed = self.snapshot.speed
         speed_text = self.metric_label(speed_label(speed), speed.tokens_per_second, 78, "≈")
-        self.number(190, 28, speed_text, 78, self.theme.accent, 18, True, ("speed", "speed_value"))
+        self.number(190, 28, speed_text, 78, self.theme.warning if speed.warning and speed.output_tokens is not None
+                    else self.theme.accent, 18, True, ("speed", "speed_value"))
         self.text(200, 29, "tok/s", self.theme.muted, 12, tags=("speed",))
         self.line(256, 17, 256, 39)
         self.hint("speed", self.speed_hint)
@@ -840,7 +1163,8 @@ class UsagePanel:
     def update_icon(self):
         if self.active_popup:
             self.active_popup.schedule_restack()
-        frame = frame_for(self.icon, self.scale, self.state()[0],
+        factor = .5 if self.mini else .6 if self.expanded else 1
+        frame = frame_for(self.icon, self.scale * factor, self.state()[0],
                           time.monotonic() - self.animation_start, self.theme, self.animation_enabled)
         if frame == self.icon_frame:
             return
@@ -853,12 +1177,14 @@ class UsagePanel:
         if self.closed:
             return
         try:
-            self.update_icon()
+            if not self.hidden:
+                self.update_icon()
         except Exception as exc:
             self.report_reader_error("状态图标绘制", exc)
         finally:
             if not self.closed:
-                self.animation_job = self.root.after(65 if self.state()[0] == "生成中" else 100, self.animate_icon)
+                delay = 1000 if self.hidden or not self.animation_enabled else 65 if self.state()[0] == "生成中" else 100
+                self.animation_job = self.root.after(delay, self.animate_icon)
 
     def refresh_visual_settings(self, force=False):
         now = time.monotonic()
@@ -872,7 +1198,9 @@ class UsagePanel:
         self.animation_enabled = preferences[1]
         # The current GDI/acrylic composition adds its tint to foreground pixels;
         # a pale tint washes out dark ink. Use opaque light surfaces for legibility.
-        self.material.apply(preferences[0] and self.theme.glass, self.theme.background)
+        opacity = 90 if self.expanded or (self.hover_deepen and (self.pointer_inside or self.menu_open)) else self.background_opacity
+        self.material.apply(preferences[0] and self.theme.glass and self.background_style != "solid", self.theme.background,
+                            self.background_style, opacity if self.background_style == "clear" else 85)
         if not self.theme.glass:
             self.material.reason = f"{self.theme.name}使用实色背景，确保深色文字清晰"
         self.background = "#000000" if self.material.enabled else self.theme.background
@@ -881,74 +1209,235 @@ class UsagePanel:
             self.root.attributes("-transparentcolor", TRANSPARENT)
         self.root.configure(bg=canvas_background)
         self.canvas.configure(bg=canvas_background)
-        self.material.resize(self.px(self.WIDTH), self.px(self.EXPANDED_HEIGHT if self.expanded else self.BAR_HEIGHT), self.px(10))
+        self.material.resize(self.px(self.view_width), self.px(self.view_height), self.px(10))
         self.render()
 
+    def set_pointer_inside(self, inside):
+        self.pointer_inside = inside
+        if self.material_update_job is not None:
+            self.root.after_cancel(self.material_update_job)
+        self.material_update_job = self.root.after(100, self.update_hover_material)
+
+    def update_hover_material(self):
+        self.material_update_job = None
+        if not self.closed and self.background_style == "clear" and self.hover_deepen:
+            self.refresh_visual_settings(force=True)
+
+    def set_layout(self, layout):
+        if layout not in ("mini", "standard") or layout == self.layout:
+            return
+        if self.layout == "mini":
+            self.mini_zoom = self.zoom
+        else:
+            self.standard_zoom = self.zoom
+        self.layout = layout
+        self.zoom = self.mini_zoom if layout == "mini" else self.standard_zoom
+        self.fonts.clear()
+        self.place_window(*self.compact_position, scale=self.dpi_scale * self.zoom)
+        self.render()
+        self.save_settings()
+
+    def set_background(self, style=None, opacity=None, deepen=None):
+        if style in ("clear", "glass", "solid"):
+            self.background_style = style
+        if opacity is not None:
+            self.background_opacity = max(40, min(80, round(opacity)))
+        if deepen is not None:
+            self.hover_deepen = bool(deepen)
+        self.refresh_visual_settings(force=True)
+        self.save_settings()
+
+    def draw_round_metrics(self):
+        s, theme = self.snapshot, self.theme
+        self.rounded(16, 60, 588, 172, 10, theme.surface)
+        for x in (204, 428):
+            self.line(x, 74, x, 158, theme.border)
+        for left, right, title, tag, hint in (
+                (17, 203, "本轮用量", "turn", self.turn_hint),
+                (205, 427, "上下文占用 · 估算", "context", self.context_hint),
+                (429, 587, "压缩次数", "compactions", self.compaction_hint)):
+            self.rounded(left, 66, right, 166, 5, theme.surface, tags=(tag,))
+            self.text(left + 15, 82, title, theme.muted, 12, tags=(tag,))
+            self.hint(tag, hint)
+
+        amount = exact(s.turn.total_tokens)
+        if self.font(22, True, True).measure(amount) > self.px(158):
+            amount = self.metric_label(compact(s.turn.total_tokens), s.turn.total_tokens, 150)
+        self.text(32, 112, amount, theme.text, 22 if len(amount) <= 11 else 15,
+                  bold=True, mono=True, tags=("turn", "turn_value"))
+        inputs = compact(s.turn.input_tokens)
+        outputs = compact(s.turn.output_tokens)
+        breakdown = f"入 {inputs}    出 {outputs}"
+        if self.font(12).measure(breakdown) > self.px(158):
+            breakdown = "入 {}   出 {}".format(*(self.metric_label(compact(v), v, 52) for v in
+                                                (s.turn.input_tokens, s.turn.output_tokens)))
+        self.text(32, 143, self.ellipsis(breakdown, 158), theme.muted, tags=("turn", "turn_split"))
+
+        percent = s.context_percent
+        color = theme.muted if percent is None else theme.warning if percent >= 90 else theme.success
+        ratio = "—" if percent is None else f"{percent:.1f}%"
+        if self.font(22, True, True).measure(ratio) > self.px(190):
+            ratio = f"{percent:.1e}%"
+        self.text(220, 112, ratio, color, 22, bold=True, mono=True, tags=("context", "context_percent"))
+        self.line(220, 135, 412, 135, theme.border, 4, ("context", "context_track"))
+        if percent:
+            self.line(220, 135, 220 + 192 * min(percent, 100) / 100, 135, color, 4, ("context", "context_bar"))
+        amounts = f"{exact(s.context_used)} / {exact(s.context_limit)}"
+        if self.font(12, False, True).measure(amounts) > self.px(192):
+            amounts = " / ".join(self.metric_label(compact(v), v, 76) for v in (s.context_used, s.context_limit))
+        self.text(220, 152, amounts, theme.muted, 12, mono=True, tags=("context", "context_value"))
+
+        current, session = exact(s.turn_compactions), exact(s.compactions)
+        size = 22
+        while size > 13 and self.font(size, True, True).measure(f"{current}/{session}") > self.px(115):
+            size -= 1
+        if self.font(size, True, True).measure(f"{current}/{session}") > self.px(115):
+            current, session = (self.metric_label(compact(v), v, 45) for v in (s.turn_compactions, s.compactions))
+        x = 444
+        for value, tag in ((current, "turn_compactions"), ("/", "divider"), (session, "session_compactions")):
+            self.text(x, 112, value, theme.muted if tag == "divider" else theme.text, size, bold=True, mono=True,
+                      tags=("compactions", tag))
+            x += self.font(size, True, True).measure(value) / self.scale + 10
+        self.text(444, 143, "本轮 / 会话", theme.muted, tags=("compactions",))
+
+    def draw_detail_pair(self, x, y, right, label, value, tag):
+        amount = exact(value)
+        # At 80% zoom, a fully grouped 64-bit count may leave too little
+        # room for a four-character caption. Keep the exact count visible.
+        space = self.px(right-x-5) - self.font(12, False, True).measure(amount)
+        if tag == "reasoning" and self.font(13).measure(label) > space:
+            label = "推理"
+        self.text(x, y, label, self.theme.muted, 13, tags=(tag,))
+        self.number(right, y, amount, right-x-self.font(13).measure(label)/self.scale-8,
+                    self.theme.text, 14, False, (tag, tag + "_value"))
+        self.hint(tag, self.usage_hint)
+
     def draw_details(self, usage):
-        right, middle = self.WIDTH - 22, self.WIDTH // 2
-        self.line(18, 49, self.WIDTH - 18, 49)
-        session_id = self.snapshot.session_id
-        self.text(22, 72, self.ellipsis(self.session_name(), self.WIDTH - 165, 13, True), self.theme.text, 13, bold=True, tags=("session", "session_title"))
-        self.text(right, 72, session_id[:8] or "尚无 ID", self.theme.muted, 11, anchor="e", mono=True, tags=("session",))
+        theme, s = self.theme, self.snapshot
+        state, reason, color = self.state()
+        self.canvas.create_image(self.px(14), self.px(10), anchor="nw", tags=("state", "status_icon"))
+        self.icon_frame = None
+        self.update_icon()
+        self.hint("state", self.follow_hint)
+        self.text(49, 23, self.ellipsis(self.session_name(), 312, 14, True), theme.text, 14,
+                  bold=True, tags=("session", "session_title"))
         self.hint("session", self.follow_hint)
-        state, reason, state_color = self.state()
-        self.text(22, 96, state, state_color, 11, tags=("detail_state",))
-        self.hint("detail_state", f"{state}：{reason}")
-        self.text(right, 96, self.data_time_text(), self.theme.muted, 11, anchor="e", tags=("data_time",))
-        self.hint("data_time", lambda: "用量统计记录时间（本地时区）：" + timestamp_label(self.snapshot.timestamp) +
-                  "\n不是界面刷新时间；空闲时保留上次有效记录时间")
-        if state in ("等待会话", "读取中", "等待统计", "读取失败"):
-            self.text(22, 117, self.ellipsis(reason, self.WIDTH - 44, 11), state_color, 11, tags=("reason",))
+        dot = 478 - self.font(12).measure(state) / self.scale - 10
+        self.canvas.create_oval(self.px(dot-3), self.px(20), self.px(dot+3), self.px(26),
+                                fill=color, outline="", tags=("state",))
+        self.text(478, 23, state, color, anchor="e", tags=("detail_state",))
+        self.hint("detail_state", self.follow_hint)
+        self.draw_window_controls(502, 23)
+        self.line(12, 46, 592, 46)
+        self.draw_round_metrics()
+
+        self.hitbox(10, 101, "scope", 183, 215)
+        self.text(17, 199, self.scope_label, theme.warning if s.source == "index" else theme.muted,
+                  13, tags=("button", "scope", "usage_scope"))
+        self.line(81, 197, 86, 202, theme.muted, tags=("button", "scope"))
+        self.line(86, 202, 91, 197, theme.muted, tags=("button", "scope"))
+        self.action("scope", self.open_scope_menu, self.usage_hint)
+        total = exact(usage.total_tokens)
+        size = 19
+        while size > 12 and self.font(size, True, True).measure(total) > self.px(242):
+            size -= 1
+        self.text(108, 199, total, theme.text, size, bold=True, mono=True, tags=("total", "total_value"))
+        unit = 118 + self.font(size, True, True).measure(total) / self.scale
+        if s.source == "index":
+            self.text(unit, 199, "非实时", theme.warning, tags=("total",))
+        elif s.total_pending:
+            self.text(unit, 199, "快照待更新", theme.warning, tags=("total", "pending"))
+        else:
+            self.text(unit, 199, "tokens", theme.muted, tags=("total",))
+        self.hint("total", lambda: self.usage_hint() + "\n" + self.data_time_text())
+        rate = usage.cache_rate
+        self.text(451, 199, "缓存命中", theme.muted, tags=("cache",))
+        self.number(586, 199, "—" if rate is None else f"{rate:.1f}%", 67,
+                    theme.success, 14, True, ("cache", "cache_rate"))
+        self.hint("cache", self.cache_hint)
+        self.draw_detail_pair(17, 230, 289, "输入", usage.input_tokens, "input")
+        self.draw_detail_pair(17, 256, 289, "已缓存", usage.cached_input_tokens, "cached")
+        self.draw_detail_pair(316, 230, 587, "输出", usage.output_tokens, "output")
+        self.draw_detail_pair(316, 256, 587, "其中推理", usage.reasoning_output_tokens, "reasoning")
+
+        self.line(12, 278, 592, 278)
+        self.text(17, 300, "均速", theme.muted, tags=("speed",))
+        speed = self.metric_label(speed_label(s.speed), s.speed.tokens_per_second, 74, "≈")
+        ink = theme.warning if s.speed.warning and s.speed.output_tokens is not None else theme.accent
+        self.text(53, 300, speed, ink, 14, bold=True, mono=True, tags=("speed", "speed_value"))
+        rate_end = 59 + self.font(14, True, True).measure(speed) / self.scale
+        self.text(rate_end, 300, "tok/s", theme.muted, tags=("speed",))
+        self.hint("speed", self.speed_hint)
+        self.line(177, 294, 177, 306)
+        if state in ("等待会话", "读取中", "等待统计", "读取失败", "索引累计", "缺少日志"):
+            self.text(191, 300, self.ellipsis(reason, 228), color, tags=("reason",))
             self.hint("reason", reason)
-        self.rounded(16, 136, self.WIDTH - 16, 287, 8, self.theme.surface)
-        self.text(28, 154, f"{self.scope_label}用量 · tokens", self.theme.muted, 11, tags=("usage_scope",))
-        self.hint("usage_scope", self.usage_hint)
-        self.line(middle, 175, middle, 247, self.theme.border)
-        entries = [
-            (28, 183, "输入总量", usage.input_tokens, middle - 24, self.theme.text, True, "input"),
-            (44, 210, "已缓存", usage.cached_input_tokens, middle - 24, self.theme.success, False, "cached"),
-            (44, 237, "未缓存", usage.uncached_input, middle - 24, self.theme.muted, False, "uncached"),
-            (middle + 20, 183, "输出总量", usage.output_tokens, right - 8, self.theme.text, True, "output"),
-            (middle + 36, 210, "其中推理", usage.reasoning_output_tokens, right - 8, self.theme.muted, False, "reasoning"),
-        ]
-        for x, y, label, number, value_x, color, bold, tag in entries:
-            self.text(x, y, label, self.theme.text if bold else self.theme.muted, 12, bold=bold, tags=(tag,))
-            self.number(value_x, y, exact(number), value_x-x-90, color, 14 if bold else 13, bold, (tag, tag + "_value"))
-            self.hint(tag, self.usage_hint)
-        self.line(28, 255, right - 8, 255)
-        self.text(28, 272, "总用量", self.theme.text, 12, bold=True, tags=("total",))
-        self.text(95, 272, "= 输入 + 输出", self.theme.muted, 11, tags=("total",))
-        self.number(right - 8, 272, exact(usage.total_tokens), self.WIDTH - 250, self.theme.accent, 15, True, ("total", "total_value"))
-        self.hint("total", self.usage_hint)
-        self.text(22, 309, self.ellipsis(self.call_summary(), self.WIDTH - 44, 12), self.theme.accent, 12, tags=("call_summary",))
+        else:
+            rate = s.median_rate
+            label = f"近 {len(s.recent_rates)} 次中位数" if rate is not None else "本轮中位数"
+            value = "—" if rate is None else self.metric_label(f"≈{rate:.1f}", rate, 69, "≈")
+            self.text(191, 300, label, theme.muted, tags=("median",))
+            self.text(191 + self.font().measure(label)/self.scale + 9, 300, value + " tok/s",
+                      theme.text, 13, bold=True, mono=True, tags=("median", "median_value"))
+            self.hint("median", lambda: self.call_summary() + "\n取本轮最近 3～5 个有效样本的中位数。"
+                      "缺少计时、计时过短或工具并行等异常样本不参与计算。")
+        self.hitbox(429, 523, "copy", 285, 315)
+        self.text(476, 300, "已复制" if self.copy_until and not self.copy_redacted else "复制统计", theme.accent,
+                  anchor="center", tags=("button", "copy", "copy_label"))
+        self.action("copy", self.copy_stats, "复制当前范围的统计，包含聊天名称、标识和数据时间。分享时可在更多中复制脱敏统计。")
+        self.hitbox(529, 591, "extra", 285, 315)
+        self.text(559, 300, "收拢" if self.extra_details else "更多", theme.accent,
+                  anchor="center", tags=("button", "extra"))
+        self.action("extra", self.toggle_extra_details, "展开或收拢未缓存输入、调用耗时、数据时间与外观设置")
+        if self.extra_details:
+            self.draw_extra_details(usage)
+
+    def draw_extra_details(self, usage):
+        self.line(12, 321, 592, 321)
+        self.draw_detail_pair(17, 344, 289, "未缓存", usage.uncached_input, "uncached")
+        self.text(587, 344, self.data_time_text(), self.theme.muted, anchor="e", tags=("data_time",))
+        self.hint("data_time", lambda: "累计时间 " + timestamp_label(self.snapshot.timestamp) +
+                  "\n最近调用 " + timestamp_label(self.snapshot.last_timestamp) +
+                  "\n显示所选统计范围的日志时间，空闲时保留上次记录")
+        sample = self.snapshot.speed
+        duration = "—" if sample.tokens_per_second is None else f"{sample.duration_ms / 1000:.2f} 秒"
+        warning = f" · {sample.warning}" if sample.warning else ""
+        summary = f"最近调用 · 输出 {exact(self.snapshot.last.output_tokens)} · 耗时 {duration}{warning}"
+        self.text(17, 373, self.ellipsis(summary, 440), self.theme.warning if warning else self.theme.accent,
+                  tags=("call_summary",))
         self.hint("call_summary", lambda: self.call_summary() + "\n" + self.speed_hint())
-        self.text(22, 341, "统计口径 ⓘ", self.theme.muted, 11, tags=("method",))
+        self.text(587, 373, self.snapshot.session_id[:8] or "尚无 ID", self.theme.muted, anchor="e",
+                  mono=True, tags=("session",))
+        self.line(12, 390, 592, 390)
+        self.text(17, 413, "统计口径 ⓘ", self.theme.muted, tags=("method",))
         self.hint("method", self.method_hint)
         for kind, x1, x2, label in (
-                ("theme", 236, 416, f"主题：{self.theme.name}"),
-                ("icon", 442, 650, f"图标：{ICONS[self.icon]}")):
-            self.hitbox(x1, x2, kind, 326, 356)
-            self.text(x1 + 12, 341, label, self.theme.text, 11, tags=("button", kind, kind + "_label"))
-            self.line(x2 - 20, 339, x2 - 16, 343, self.theme.muted, tags=("button", kind))
-            self.line(x2 - 16, 343, x2 - 12, 339, self.theme.muted, tags=("button", kind))
+                ("theme", 119, 284, f"主题：{self.theme.name}"),
+                ("icon", 291, 460, f"图标：{ICONS[self.icon]}")):
+            self.hitbox(x1, x2, kind, 398, 428)
+            self.text(x1+7, 413, label, self.theme.text, tags=("button", kind, kind + "_label"))
+            self.line(x2-20, 411, x2-16, 415, self.theme.muted, tags=("button", kind))
+            self.line(x2-16, 415, x2-12, 411, self.theme.muted, tags=("button", kind))
             self.action(kind, lambda value=kind: self.open_appearance_menu(value),
-                        "主题与图标独立选择，切换立即生效并保存；也可从右键菜单选择")
-        self.hitbox(self.WIDTH - 115, self.WIDTH - 20, "copy", 326, 356)
-        self.text(self.WIDTH - 67, 341, "已复制" if self.copy_until else "复制统计", self.theme.accent, 11,
-                  anchor="center", tags=("button", "copy", "copy_label"))
-        self.action("copy", self.copy_stats, "复制当前范围的精确用量、缓存命中率、速度口径及数据时间")
+                        "主题与图标可独立选择，切换立即生效并保存。也可从右键菜单选择。")
+        self.hitbox(465, 593, "safe_copy", 398, 428)
+        self.text(529, 413, "已脱敏复制" if self.copy_until and self.copy_redacted else "复制脱敏统计",
+                  self.theme.accent, anchor="center", tags=("button", "safe_copy", "safe_copy_label"))
+        self.action("safe_copy", lambda: self.copy_stats(redacted=True), "省略聊天名称、标识、路径及原始错误内容")
 
     def data_time_text(self):
-        return "数据时间：" + data_age(self.snapshot.timestamp)
+        return "索引值 · 非实时" if self.snapshot.source == "index" else "数据时间：" + data_age(self.usage_timestamp)
 
     def refresh_transient(self):
         # Update only these items: idle clocks must not redraw hovered controls.
-        self.refresh_visual_settings()
-        if self.expanded:
+        if not self.hidden:
+            self.refresh_visual_settings()
+        if self.expanded and self.extra_details and not self.hidden:
             self.canvas.itemconfigure("data_time", text=self.data_time_text())
         if self.copy_until and time.monotonic() >= self.copy_until:
             self.copy_until = 0
             self.canvas.itemconfigure("copy_label", text="复制统计")
+            self.canvas.itemconfigure("safe_copy_label", text="复制脱敏统计")
         if self.settings_error and time.monotonic() >= self.settings_retry_at:
             self.save_settings()
 
@@ -991,29 +1480,57 @@ class UsagePanel:
             self.tooltip = None
         self.canvas.configure(cursor="")
 
-    def report_reader_error(self, name, error):
+    def refresh_titles(self):
+        # Called by the active reader, never on the Tk thread.
+        if time.monotonic() < self.check_titles_at:
+            return
+        self.check_titles_at = time.monotonic() + 1
+        try:
+            stat = (self.sessions_root.parent / "session_index.jsonl").stat()
+        except OSError:
+            return
+        stamp = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+        if stamp != self.title_stamp:
+            titles = read_titles(self.sessions_root)
+            if titles:
+                self.title_queue.put(titles)
+                self.title_stamp = stamp
+
+    def report_reader_error(self, name, error, generation=None, kind=""):
         # pythonw has no stderr: record background failures explicitly, with a rate limit.
         signature = (type(error).__name__, str(error))
         now = time.monotonic()
         with self.reader_log_lock:
-            previous = self.reader_errors.get(name)
+            if generation is not None and (generation != self.generation or self.stop.is_set()):
+                return
+            key = name, generation
+            previous = self.reader_errors.get(key)
             if previous and previous[0] == signature and now - previous[1] < 60:
                 return
-            self.reader_errors[name] = (signature, now)
+            self.reader_errors[key] = (signature, now, previous[2] if previous else now)
             try:
                 with (self.state_dir / "panel-error.log").open("a", encoding="utf-8") as stream:
-                    stream.write(f"\n{datetime.now().astimezone().isoformat(timespec='seconds')} [{name}] 失败，自动重试\n")
-                    traceback.print_exception(type(error), error, error.__traceback__, file=stream)
+                    extra = f"（读取代次 {generation}）" if generation is not None else ""
+                    stream.write(f"\n{datetime.now().astimezone().isoformat(timespec='seconds')} [{name}] 失败，自动重试{extra}\n")
+                    if generation is not None:
+                        stream.write(f"{kind or type(error).__name__} · {getattr(error, 'errno', None) or '数据读取异常'}\n")
+                    else:
+                        traceback.print_exception(type(error), error, error.__traceback__, file=stream)
             except OSError:
                 pass
 
-    def report_reader_recovered(self, name):
+    def report_reader_recovered(self, name, generation=None, cancelled=False):
         with self.reader_log_lock:
-            if self.reader_errors.pop(name, None) is None:
+            if generation is not None and not cancelled and (generation != self.generation or self.stop.is_set()):
+                return
+            previous = self.reader_errors.pop((name, generation), None)
+            if previous is None:
                 return
             try:
                 with (self.state_dir / "panel-error.log").open("a", encoding="utf-8") as stream:
-                    stream.write(f"{datetime.now().astimezone().isoformat(timespec='seconds')} [{name}] 已恢复\n")
+                    outcome = "已取消" if cancelled else "已恢复"
+                    extra = f"（读取代次 {generation}，持续 {time.monotonic() - previous[2]:.1f} 秒）" if generation is not None else ""
+                    stream.write(f"{datetime.now().astimezone().isoformat(timespec='seconds')} [{name}] {outcome}{extra}\n")
             except OSError:
                 pass
 
@@ -1031,7 +1548,7 @@ class UsagePanel:
         if (not self.stop.is_set() and self.worker is not None and not self.worker.is_alive()
                 and (not self.follow_enabled or self.follow_selection.path)):
             reason = "用量读取线程意外停止，正在恢复"
-            self.report_reader_error("用量读取", RuntimeError(reason))
+            self.report_reader_error("读取线程", RuntimeError(reason))
             self.start_reader()
             self.snapshot.loading, self.snapshot.error = False, reason
             return True
@@ -1043,8 +1560,10 @@ class UsagePanel:
             if generation != current:
                 return
             health = self.reader_health.setdefault(name, {})
-            health.update(last_check=datetime.now().astimezone().isoformat(timespec="seconds"), error=error, **details)
-            if not error:
+            retries = health.get("retries", 0) + 1 if error else 0
+            health.update(last_check=datetime.now().astimezone().isoformat(timespec="seconds"),
+                          error=error, generation=generation, retries=retries, **details)
+            if not error and not details.get("relocating"):
                 health["last_success"] = health["last_check"]
 
     def restart_following(self):
@@ -1063,14 +1582,18 @@ class UsagePanel:
         self.start_reader()
         self.render()
 
-    def start_reader(self):
+    def stop_reader(self):
         self.stop.set()
-        self.stop = threading.Event()
+        self.report_reader_recovered("用量读取", self.generation, cancelled=True)
         self.generation += 1
-        generation, stop, path = self.generation, self.stop, self.path
-        self.read_cache.activate(generation)
+        self.read_cache.activate(self.generation)
         with self.health_lock:
             self.reader_health["usage"] = {}
+
+    def start_reader(self):
+        self.stop_reader()
+        self.stop = threading.Event()
+        generation, stop, path = self.generation, self.stop, self.path
         session_id = self.follow_selection.session_id if self.follow_enabled else ""
         self.snapshot = Snapshot(session_id=session_id)
         interval = max(0.25, float(self.config.get("refresh_ms", 1000)) / 1000)
@@ -1078,22 +1601,48 @@ class UsagePanel:
         def worker():
             tailer = None
             reused = False
+            missing_since = None
             while not stop.is_set():
                 try:
+                    if not self.follow_enabled:
+                        self.refresh_titles()
                     if tailer is None:
                         tailer, reused = self.read_cache.acquire(path, generation, LogTailer)
                     copy = Snapshot(**vars(tailer.poll()))
-                    self.read_cache.store(path, generation, tailer)
-                    self.reader_checked("usage", copy.error, generation, offset=tailer.offset,
-                                        reused_checkpoint=reused, skipped=copy.skipped)
-                    if copy.error:
-                        self.report_reader_error("用量读取", RuntimeError(copy.error))
+                    if stop.is_set() or generation != self.generation:
+                        return
+                    if session_id and copy.session_id and session_id.lower() != copy.session_id.lower():
+                        self.read_cache.invalidate(path, generation)
+                        self.rejected_paths.put((generation, session_id, path, tailer.identity, tailer.file_stamp))
+                        copy = Snapshot(loading=False, error="日志会话标识与导航目标不一致，正在重新定位",
+                                        error_kind="SessionMismatch")
+                    elif copy.missing_file and session_id:
+                        missing_since = missing_since or time.monotonic()
+                        if time.monotonic() - missing_since < 1:
+                            copy = Snapshot(loading=True, message="会话文件位置变化，正在重新定位", missing_file=True)
+                        else:
+                            copy = Snapshot(loading=False, error=copy.error, missing_file=True, error_kind=copy.error_kind)
+                    elif copy.error:
+                        copy = Snapshot(loading=False, error=copy.error, session_id=copy.session_id,
+                                        missing_file=copy.missing_file, error_kind=copy.error_kind)
                     else:
-                        self.report_reader_recovered("用量读取")
+                        missing_since = None
+                        self.read_cache.store(path, generation, tailer)
+                    self.reader_checked("usage", copy.error, generation, offset=tailer.offset,
+                                        reused_checkpoint=reused, skipped=copy.skipped, oversized=copy.oversized,
+                                        malformed=copy.malformed, pending_line=copy.pending_line,
+                                        relocating=copy.missing_file)
+                    if copy.error:
+                        self.report_reader_error("用量读取", RuntimeError(copy.error), generation, copy.error_kind)
+                    elif not copy.loading:
+                        self.report_reader_recovered("用量读取", generation)
+                        self.report_reader_recovered("读取线程")
                 except Exception as exc:
-                    self.report_reader_error("用量读取", exc)
+                    if stop.is_set() or generation != self.generation:
+                        return
+                    self.report_reader_error("用量读取", exc, generation)
                     # A failed batch may have advanced its offset; replay from the start.
-                    self.read_cache.invalidate(path)
+                    self.read_cache.invalidate(path, generation)
                     tailer = None
                     copy = Snapshot(loading=False, error=f"用量读取异常，正在重试：{type(exc).__name__}: {exc}")
                     self.reader_checked("usage", copy.error, generation)
@@ -1110,7 +1659,8 @@ class UsagePanel:
                         self.queue.put_nowait((generation, copy))
                     except queue.Full:
                         pass
-                stop.wait(max(1.0, interval) if copy.error else 0.01 if copy.loading else interval)
+                stop.wait(0.25 if copy.missing_file and copy.loading else max(1.0, interval)
+                          if copy.error else 0.01 if copy.loading else interval)
 
         self.worker = threading.Thread(target=worker, daemon=True, name="CodexLogReader")
         self.worker.start()
@@ -1127,18 +1677,28 @@ class UsagePanel:
                     if follower is None:
                         follower = DesktopSessionFollower(self.config["desktop_logs_root"], self.sessions_root,
                                                           window_id=int(self.config.get("follow_window_id", 1)))
+                    self.refresh_titles()
+                    while not self.rejected_paths.empty():
+                        usage_generation, *rejected = self.rejected_paths.get_nowait()
+                        if usage_generation == self.generation:
+                            follower.resolver.reject(*rejected)
                     selection = follower.poll()
-                    if selection.error:
+                    if stop.is_set() or generation != self.follow_generation:
+                        return
+                    if selection.error and selection.lookup != "error":
                         self.report_reader_error("自动跟随", RuntimeError(selection.error))
                     else:
                         self.report_reader_recovered("自动跟随")
                 except Exception as exc:
+                    if stop.is_set() or generation != self.follow_generation:
+                        return
                     self.report_reader_error("自动跟随", exc)
                     follower = None
                     selection = Selection(error=f"当前聊天识别失败，正在重试：{type(exc).__name__}: {exc}")
                 self.reader_checked("follow", selection.error, generation, window_id=selection.window_id,
                                     desktop_pid=selection.desktop_pid,
-                                    navigation_timestamp=selection.navigation_timestamp)
+                                    navigation_timestamp=selection.navigation_timestamp,
+                                    lookup_attempts=getattr(getattr(follower, "resolver", None), "attempts", 0))
                 try:
                     self.follow_queue.put_nowait((generation, selection))
                 except queue.Full:
@@ -1150,7 +1710,7 @@ class UsagePanel:
                         self.follow_queue.put_nowait((generation, selection))
                     except queue.Full:
                         pass
-                stop.wait(1.0 if selection.error else 0.5)
+                stop.wait(1.0 if selection.error else 0.02 if selection.loading else 0.5)
 
         self.follow_worker = threading.Thread(target=worker, daemon=True, name="CodexCurrentChat")
         self.follow_worker.start()
@@ -1162,12 +1722,17 @@ class UsagePanel:
         self.follow_selection = selection
         old_window = (previous.desktop_pid, previous.window_id)
         new_window = (selection.desktop_pid, selection.window_id)
-        if old_window != new_window:
+        lookup_changed = selection.lookup != previous.lookup and selection.lookup in ("missing", "error", "index")
+        if old_window != new_window or lookup_changed:
             with self.reader_log_lock:
                 try:
                     with (self.state_dir / "panel-follow.log").open("a", encoding="utf-8") as stream:
-                        stream.write(f"{datetime.now().astimezone().isoformat(timespec='seconds')} [自动跟随窗口] "
-                                     f"{old_window} -> {new_window}；{selection.window_reason or selection.message or selection.error}\n")
+                        stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+                        if old_window != new_window:
+                            stream.write(f"{stamp} [自动跟随窗口] {old_window} -> {new_window} "
+                                         f"{selection.window_reason or selection.message or selection.error}\n")
+                        if lookup_changed:
+                            stream.write(f"{stamp} [会话定位] {selection.lookup} {selection.error or selection.message}\n")
                 except OSError:
                     pass
         if selection.path:
@@ -1176,23 +1741,19 @@ class UsagePanel:
                 self.snapshot.session_id = selection.session_id
         else:
             # Never present the previous chat's counters as the newly opened chat.
-            self.stop.set()
-            self.generation += 1
-            self.read_cache.activate(self.generation)
-            with self.health_lock:
-                self.reader_health["usage"] = {}
+            self.stop_reader()
             self.snapshot = Snapshot(session_id=selection.session_id, loading=selection.loading,
-                                     error=selection.error, message=selection.message)
+                                     error=selection.error, message=selection.message,
+                                     source=selection.lookup or "waiting", has_usage=selection.index_total is not None,
+                                     total=Usage(total_tokens=selection.index_total))
         return True
 
     def publish_status(self):
-        if time.monotonic() >= self.heartbeat_at:
-            self.reported_at = datetime.now().astimezone().isoformat(timespec="seconds")
-            self.heartbeat_at = time.monotonic() + 1
         with self.health_lock:
             health = {name: dict(value) for name, value in self.reader_health.items()}
+        s = self.snapshot
         data = {"running": not self.closed, "process_id": os.getpid(), "close_reason": self.close_reason,
-                "reported_at": self.reported_at, "hidden": self.hidden,
+                "hidden": self.hidden, "invalid_settings": self.invalid_settings,
                 "reader_health": health, "read_cache": self.read_cache.summary(),
                 "settings_error": self.settings_error, "last_action": self.last_action,
                 "session_name": self.session_name(),
@@ -1205,8 +1766,10 @@ class UsagePanel:
                 "navigation_timestamp": self.follow_selection.navigation_timestamp if self.follow_enabled else "",
                 "follow_reader_alive": bool(self.follow_worker and self.follow_worker.is_alive()),
                 "usage_reader_alive": bool(self.worker and self.worker.is_alive()),
-                "material": "acrylic" if self.material and self.material.enabled else "solid",
+                "material": ("clear" if self.background_style == "clear" else "acrylic") if self.material and self.material.enabled else "solid",
                 "material_reason": self.material.reason if self.material else "尚未初始化",
+                "layout": self.layout, "topmost": self.topmost, "background_style": self.background_style,
+                "background_opacity": self.background_opacity,
                 "animation_enabled": self.animation_enabled,
                 "theme": self.theme_id, "icon": self.icon,
                 "session_id": self.snapshot.session_id, "mode": self.mode,
@@ -1216,6 +1779,14 @@ class UsagePanel:
                 "cached_input_tokens": self.snapshot.total.cached_input_tokens,
                 "input_tokens": self.snapshot.total.input_tokens,
                 "last_tokens": self.snapshot.last.total_tokens,
+                "usage_source": s.source, "last_source": s.last_source, "last_timestamp": s.last_timestamp,
+                "total_pending": s.total_pending, "turn_tokens": s.turn.total_tokens,
+                "turn_source": s.turn_source, "turn_timestamp": s.turn_timestamp,
+                "context_used": s.context_used, "context_limit": s.context_limit,
+                "context_percent": s.context_percent, "context_timestamp": s.context_timestamp,
+                "compactions": s.compactions, "turn_compactions": s.turn_compactions,
+                "speed_warning": s.speed.warning, "tool_overlap_ms": s.speed.tool_overlap_ms,
+                "median_tokens_per_second": s.median_rate, "median_samples": len(s.recent_rates),
                 "cache_percent": self.snapshot.total.cache_rate,
                 "tokens_per_second": self.snapshot.speed.tokens_per_second,
                 "speed_output_tokens": self.snapshot.speed.output_tokens,
@@ -1225,15 +1796,7 @@ class UsagePanel:
                 "usage_timestamp": self.snapshot.timestamp,
                 "error": self.snapshot.error, "loading": self.snapshot.loading,
                 "display_state": self.state()[0], "state_reason": self.state()[1]}
-        if data == self.last_status:
-            return
-        try:
-            temporary = self.state_dir / "status.tmp"
-            temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            temporary.replace(self.state_dir / "status.json")
-            self.last_status = data
-        except OSError:
-            pass
+        self.publisher.publish(data)
 
     def tick(self):
         if self.closed:
@@ -1256,8 +1819,13 @@ class UsagePanel:
         if self.commands:
             for command in self.commands.pending():
                 self.handle_command(command)
-        self.ensure_visible()
+        if not self.hidden:
+            self.ensure_visible()
         changed = self.ensure_readers()
+        while not self.title_queue.empty():
+            before = self.session_name()
+            self.titles = self.title_queue.get_nowait()
+            changed = changed or before != self.session_name()
         latest_selection = None
         try:
             while True:
@@ -1305,7 +1873,8 @@ class UsagePanel:
         for mode, label in (("total", "会话累计"), ("last", "最近调用")):
             menu.add_radiobutton(label=label, value=mode, variable=self.scope_variable,
                                  command=lambda value=mode: self.set_mode(value))
-        self.popup_menu(menu, self.canvas.winfo_rootx() + self.px(264), self.canvas.winfo_rooty() + self.px(48))
+        x, y = (163, 34) if self.mini else (12, 218) if self.expanded else (264, 48)
+        self.popup_menu(menu, self.canvas.winfo_rootx() + self.px(x), self.canvas.winfo_rooty() + self.px(y))
 
     def new_menu(self, parent=None):
         return tk.Menu(parent or self.root, tearoff=False, bg=self.theme.surface, fg=self.theme.text,
@@ -1320,6 +1889,7 @@ class UsagePanel:
         else:
             variable, selected, setter = self.icon_variable, self.icon, self.set_icon
             options = ICONS.items()
+            menu.icon_keys = tuple(ICONS)
         variable.set(selected)
         for value, label in options:
             menu.add_radiobutton(label=label, value=value, variable=variable,
@@ -1332,8 +1902,9 @@ class UsagePanel:
         if previous is not None:
             previous.destroy()
         menu = self.appearance_menus[kind] = self.appearance_menu(kind)
-        x = 236 if kind == "theme" else 442
-        self.popup_menu(menu, self.canvas.winfo_rootx() + self.px(x), self.canvas.winfo_rooty() + self.px(364))
+        x = 122 if kind == "theme" else 296
+        self.popup_menu(menu, self.canvas.winfo_rootx() + self.px(x),
+                        self.canvas.winfo_rooty() + self.px(self.view_height-8))
 
     def set_theme(self, theme_id):
         if theme_id not in THEMES or theme_id == self.theme_id:
@@ -1359,6 +1930,7 @@ class UsagePanel:
     def popup_menu(self, menu, x, y):
         self.menu_open = True
         self.hide_tooltip()
+        self.refresh_visual_settings(force=True)
         try:
             self.active_popup = ThemedMenu(self.root, menu, self.theme, self.font(12), self.scale, work_area(self.root))
             self.active_popup.show(x, y)
@@ -1367,11 +1939,14 @@ class UsagePanel:
             self.menu_open = False
             if not self.closed:
                 self.hide_tooltip()
+                self.refresh_visual_settings(force=True)
 
     def toggle_topmost(self):
         self.topmost = not self.topmost
-        self.root.attributes("-topmost", self.topmost)
         self.hide_tooltip()
+        result = reveal_window(self.root, self.topmost)
+        self.last_action = ("置顶已开启" if self.topmost else "置顶已取消") + (
+            "" if result["visible"] and result["unobscured"] else "；窗口仍被遮挡，可从托盘找回")
         self.render()
         self.save_settings()
 
@@ -1383,10 +1958,18 @@ class UsagePanel:
             self.compact_position = (self.root.winfo_x(), self.root.winfo_y())
         area = work_area(self.root)
         self.expanded = expanded
+        self.extra_details = False
         x, y = self.compact_position
         # Collapse always returns to the saved compact anchor, never the expanded bottom edge.
-        self.place_window(x, y, area=area)
+        self.place_window(x, y, scale=self.dpi_scale * self.zoom, area=area)
         self.hide_tooltip()
+        self.refresh_visual_settings(force=True)
+
+    def toggle_extra_details(self):
+        if not self.expanded:
+            return
+        self.extra_details = not self.extra_details
+        self.place_window(*self.compact_position, scale=self.dpi_scale * self.zoom, area=work_area(self.root))
         self.render()
 
     def drag_start(self, event):
@@ -1412,16 +1995,16 @@ class UsagePanel:
     def drag_motion(self, event):
         if self.resize_origin:
             edge, sx, sy, x, y, original = self.resize_origin
-            height = self.EXPANDED_HEIGHT if self.expanded else self.BAR_HEIGHT
+            height = self.view_height
             dx, dy = event.x_root - sx, event.y_root - sy
-            vx = -self.WIDTH if "w" in edge else self.WIDTH if "e" in edge else 0
+            vx = -self.view_width if "w" in edge else self.view_width if "e" in edge else 0
             vy = -height if "n" in edge else height if "s" in edge else 0
             area = work_area(self.root)
             scale = self.limited_scale(original + (dx * vx + dy * vy) / (vx * vx + vy * vy), area)
-            dw, dh = round(self.WIDTH * original) - round(self.WIDTH * scale), round(height * original) - round(height * scale)
+            dw, dh = round(self.view_width * original) - round(self.view_width * scale), round(height * original) - round(height * scale)
             x += dw if "w" in edge else dw // 2 if not vx else 0
             y += dh if "n" in edge else dh // 2 if not vy else 0
-            self.zoom = max(self.MIN_ZOOM, min(scale / self.dpi_scale, self.MAX_ZOOM))
+            self.zoom = max(self.minimum_zoom, min(scale / self.dpi_scale, self.MAX_ZOOM))
             if self.place_window(x, y, scale, area):
                 self.render()
         elif self.drag_origin:
@@ -1447,7 +2030,7 @@ class UsagePanel:
             self.save_settings()
             self.canvas.configure(cursor="")
 
-    def context_menu(self, event):
+    def context_menu(self, event=None):
         self.hide_tooltip()
         if self.context_popup is not None:
             self.context_popup.destroy()
@@ -1459,14 +2042,40 @@ class UsagePanel:
         menu.add_command(label="自动跟随当前聊天" if self.follow_enabled else "跟踪指定日志", state="disabled")
         menu.add_command(label="取消置顶" if self.topmost else "保持置顶", command=self.toggle_topmost)
         menu.add_command(label="恢复默认大小", command=self.reset_size)
+        layout_menu = self.new_menu(menu)
+        layout_var = self.layout_variable
+        layout_var.set(self.layout)
+        for value, label in (("mini", "迷你横条"), ("standard", "标准横条")):
+            layout_menu.add_radiobutton(label=label, value=value, variable=layout_var, command=lambda selected=value: self.set_layout(selected))
+        menu.add_cascade(label="布局：" + ("迷你横条" if self.layout == "mini" else "标准横条"), menu=layout_menu)
+        material_menu = self.new_menu(menu)
+        material_var = self.background_variable
+        material_var.set(self.background_style)
+        names = {"clear": "清透半透明", "glass": "毛玻璃", "solid": "实色"}
+        for value, label in names.items():
+            material_menu.add_radiobutton(label=label, value=value, variable=material_var, command=lambda selected=value: self.set_background(style=selected))
+        fallback = "（当前实色）" if self.background_style != "solid" and self.material and not self.material.enabled else ""
+        menu.add_cascade(label="背景：" + names[self.background_style] + fallback, menu=material_menu)
+        opacity_menu = self.new_menu(menu)
+        opacity_var = self.opacity_variable
+        opacity_var.set(self.background_opacity)
+        for opacity in range(40, 81, 5):
+            opacity_menu.add_radiobutton(label=f"{opacity}%" + ("（更透）" if opacity == 40 else "（更实）" if opacity == 80 else ""),
+                                        value=opacity, variable=opacity_var, command=lambda value=opacity: self.set_background(opacity=value))
+        menu.add_cascade(label=f"背景不透明度：{self.background_opacity}%", menu=opacity_menu,
+                         state="normal" if self.background_style == "clear" and self.theme.glass else "disabled")
+        menu.add_command(label="悬停加深背景：" + ("开启" if self.hover_deepen else "关闭"),
+                         command=lambda: self.set_background(deepen=not self.hover_deepen))
         menu.add_command(label="复制当前统计", command=self.copy_stats)
+        menu.add_command(label="复制脱敏统计", command=lambda: self.copy_stats(redacted=True))
         menu.add_command(label="运行状态与诊断…", command=self.open_diagnostics)
         if self.settings_error:
             menu.add_command(label="设置未保存：立即重试", command=self.save_settings)
         menu.add_command(label="启动设置…", command=self.open_launcher)
         menu.add_separator()
         menu.add_command(label="退出", command=self.close)
-        self.popup_menu(menu, event.x_root, event.y_root)
+        x, y = (event.x_root, event.y_root) if event is not None else (self.root.winfo_x() + self.px(self.view_width - 32), self.root.winfo_y() + self.px(self.view_height))
+        self.popup_menu(menu, x, y)
 
     def open_launcher(self):
         import subprocess
@@ -1493,21 +2102,28 @@ class UsagePanel:
                     self.hidden = True
                     self.root.withdraw()
                 else:
+                    was_hidden = self.hidden
                     self.hidden = False
+                    if was_hidden:
+                        self.render()
                     self.root.deiconify()
                     self.root.update_idletasks()
                     if command == "recenter":
                         x, y = self.root.winfo_pointerxy()
                         area = work_area(self.root, (x, y, x+1, y+1))
                         left, top, right, bottom = area
-                        x = left + (right-left-self.px(self.WIDTH)) // 2
-                        y = top + (bottom-top-self.px(self.EXPANDED_HEIGHT if self.expanded else self.BAR_HEIGHT)) // 2
+                        x = left + (right-left-self.px(self.view_width)) // 2
+                        y = top + (bottom-top-self.px(self.view_height)) // 2
                         self.compact_position = (x, y)
                         self.place_window(x, y, area=area)
                         self.render()
                         self.save_settings()
                     self.ensure_visible()
-                    self.root.lift()
+                    result = reveal_window(self.root, self.topmost)
+                    if not result["visible"] or not result["unobscured"]:
+                        self.last_action = labels[command] + "：窗口仍被遮挡，系统未允许前置；请从托盘重试"
+                        self.publish_status()
+                        return
             elif command == "rediscover":
                 self.restart_following()
             elif command == "reload":
@@ -1523,41 +2139,89 @@ class UsagePanel:
             self.report_reader_error("面板操作", exc)
         self.publish_status()
 
-    def stats_text(self):
+    def stats_text(self, redacted=False):
+        s = self.snapshot
         usage = self.current_usage
         rate = "—" if usage.cache_rate is None else f"{usage.cache_rate:.2f}%"
         state, reason, _ = self.state()
+        header = (f"状态：{state}" if redacted else
+                  f"聊天：{self.session_name()}\n会话 ID：{s.session_id or '—'}\n状态：{state}（{reason}）")
+        ratio = "—" if s.context_percent is None else f"{s.context_percent:.1f}%"
+        total_label = "索引累计（非实时）" if s.source == "index" and self.mode == "total" else "总用量（输入 + 输出）"
+        note = "最近调用已结算，累计待更新\n" if s.total_pending else ""
+        if s.source == "index" and self.mode == "last":
+            note = f"索引累计（非实时）：{exact(s.total.total_tokens)}，最近调用不可用\n"
         return (f"Codex 用量统计\n统计范围：{self.scope_label}\n"
-                f"聊天：{self.session_name()}\n会话 ID：{self.snapshot.session_id or '—'}\n"
-                f"状态：{state}（{reason}）\n单位：tokens\n"
+                f"{header}\n{note}单位：tokens\n"
                 f"输入总量：{exact(usage.input_tokens)}\n  已缓存：{exact(usage.cached_input_tokens)}\n"
                 f"  未缓存：{exact(usage.uncached_input)}\n输出总量：{exact(usage.output_tokens)}\n"
-                f"  其中推理：{exact(usage.reasoning_output_tokens)}\n总用量（输入 + 输出）：{exact(usage.total_tokens)}\n"
+                f"  其中推理：{exact(usage.reasoning_output_tokens)}\n{total_label}：{exact(usage.total_tokens)}\n"
                 f"缓存命中率：{rate}（已缓存 ÷ 输入）\n{self.call_summary()}\n"
-                "速度口径：本轮最近一次已结算调用的平均生成速度，不随统计范围切换；≈ 为本地记录估算，非逐 token 瞬时速度。"
-                "包含推理和工具参数输出，不计工具执行等待。\n"
-                "会话累计用量不代表当前上下文占用；缓存属于输入，推理属于输出；— 表示缺少有效数据。\n"
-                f"数据时间（用量统计记录，本地时区）：{timestamp_label(self.snapshot.timestamp)}")
+                f"本轮用量：{exact(s.turn.total_tokens)}（输入 {exact(s.turn.input_tokens)}，输出 {exact(s.turn.output_tokens)}）\n"
+                f"上下文占用估算：{exact(s.context_used)} / {exact(s.context_limit)}（{ratio}）\n"
+                f"压缩次数：本轮 {exact(s.turn_compactions)}，会话 {exact(s.compactions)}\n"
+                "均速按本地可见的生成时段估算，包含推理和工具参数输出。并行工具或计时缺失会影响结果。\n"
+                "会话累计用量不代表当前上下文占用。缓存属于输入，推理属于输出。— 表示缺少有效数据。\n"
+                f"数据时间（用量统计记录，本地时区）：{timestamp_label(self.usage_timestamp)}\n"
+                f"累计时间：{timestamp_label(s.timestamp)}\n最近调用时间：{timestamp_label(s.last_timestamp)}\n"
+                f"本轮记录时间：{timestamp_label(s.turn_timestamp)}\n上下文快照时间：{timestamp_label(s.context_timestamp)}")
 
-    def copy_stats(self):
+    def copy_stats(self, redacted=False):
         self.root.clipboard_clear()
-        self.root.clipboard_append(self.stats_text())
+        self.root.clipboard_append(self.stats_text(redacted))
         self.copy_until = time.monotonic() + 1.8
-        self.canvas.itemconfigure("copy_label", text="已复制")
+        self.copy_redacted = redacted
+        self.canvas.itemconfigure("copy_label", text="复制统计" if redacted else "已复制")
+        self.canvas.itemconfigure("safe_copy_label", text="已脱敏复制" if redacted else "复制脱敏统计")
 
     def select_session(self, path):
         self.path = Path(path)
-        self.titles = read_titles(self.sessions_root)
         self.start_reader()
-        self.render()
-        self.save_settings()
+        if not self.follow_enabled:
+            self.render()
+            self.save_settings()
 
     def load_settings(self):
         try:
-            value = json.loads((self.state_dir / "settings.json").read_text(encoding="utf-8"))
-            return value if isinstance(value, dict) else {}
-        except (OSError, ValueError, UnicodeError):
+            raw = (self.state_dir / "settings.json").read_bytes()
+        except FileNotFoundError:
             return {}
+        except OSError:
+            self.settings_unreadable = True
+            self.invalid_settings = ["文件读取失败"]
+            return {}
+        try:
+            value = json.loads(raw.decode("utf-8-sig"))
+        except (ValueError, UnicodeError, RecursionError):
+            value = None
+        if not isinstance(value, dict):
+            self.invalid_settings = ["文件格式"]
+            value = {}
+        choices = {"layout": ("mini", "standard"), "mode": ("total", "last"),
+                   "background_style": ("clear", "glass", "solid"), "theme": tuple(THEMES), "icon": tuple(ICONS)}
+        limits = {"x": (-1000000, 1000000), "y": (-1000000, 1000000),
+                  "zoom": (self.MIN_ZOOM, self.MAX_ZOOM), "mini_zoom": (1, self.MAX_ZOOM),
+                  "background_opacity": (40, 80)}
+        for key in (*choices, *limits, "session", "topmost", "hover_deepen"):
+            if key not in value:
+                continue
+            item = value[key]
+            if key in choices:
+                valid = isinstance(item, str) and item in choices[key]
+            elif key in limits:
+                low, high = limits[key]
+                valid = type(item) in (int, float) and low <= item <= high
+            elif key == "session":
+                valid = isinstance(item, str) and "\0" not in item
+            else:
+                valid = isinstance(item, bool)
+            if not valid:
+                del value[key]
+                self.invalid_settings.append(key)
+        if self.invalid_settings:
+            # Never replace damaged preferences before retaining their exact bytes.
+            self.settings_backup = raw
+        return value
 
     def save_settings(self):
         if self.closed:
@@ -1566,14 +2230,36 @@ class UsagePanel:
             self.root.update_idletasks()
             self.compact_position = (self.root.winfo_x(), self.root.winfo_y())
         x, y = self.compact_position
-        value = {"session": str(self.path), "mode": self.mode, "topmost": self.topmost,
-                 "x": x, "y": y, "theme": self.theme_id, "icon": self.icon}
-        if not math.isclose(self.zoom, 1.0):
-            value["zoom"] = round(self.zoom, 6)
+        if self.layout == "mini":
+            self.mini_zoom = self.zoom
+        else:
+            self.standard_zoom = self.zoom
+        value = {"mode": self.mode, "topmost": self.topmost,
+                 "x": x, "y": y, "theme": self.theme_id, "icon": self.icon,
+                 "layout": self.layout, "background_style": self.background_style,
+                 "background_opacity": self.background_opacity, "hover_deepen": self.hover_deepen}
+        if not self.follow_enabled:
+            value["session"] = str(self.path)
+        if not math.isclose(self.standard_zoom, 1.0):
+            value["zoom"] = round(self.standard_zoom, 6)
+        if not math.isclose(self.mini_zoom, 1.0):
+            value["mini_zoom"] = round(self.mini_zoom, 6)
         temporary = self.state_dir / "settings.tmp"
         try:
+            if self.settings_unreadable:
+                raise OSError("启动时原设置无法读取，已保留原文件，请检查权限后重启面板")
+            if self.settings_backup is not None:
+                if (self.state_dir / "settings.json").read_bytes() != self.settings_backup:
+                    raise OSError("原设置已被其他程序修改，已保留原文件，请重新加载面板")
+                backup = self.state_dir / datetime.now().strftime("settings-invalid-%Y%m%d-%H%M%S-%f.json")
+                with backup.open("xb") as stream:
+                    stream.write(self.settings_backup)
+                self.settings_backup = None
+            if value == self.saved and not self.settings_error:
+                return True
             temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
             temporary.replace(self.state_dir / "settings.json")
+            self.saved = value
         except OSError as exc:
             message = f"{type(exc).__name__}：{exc}"
             changed = message != self.settings_error
@@ -1628,7 +2314,7 @@ class UsagePanel:
         self.save_settings()
         self.close_reason = reason
         self.closed = True
-        self.stop.set()
+        self.stop_reader()
         self.follow_stop.set()
         self.publish_status()
         if self.poll_job:
@@ -1636,6 +2322,9 @@ class UsagePanel:
         if self.animation_job:
             self.root.after_cancel(self.animation_job)
             self.animation_job = None
+        if self.material_update_job is not None:
+            self.root.after_cancel(self.material_update_job)
+            self.material_update_job = None
         self.hide_tooltip()
         self.hide_save_notice()
         self.icon_images.clear()
@@ -1657,6 +2346,9 @@ def main(argv=None):
         result = asdict(snapshot)
         result["total_cache_percent"] = snapshot.total.cache_rate
         result["last_cache_percent"] = snapshot.last.cache_rate
+        result["context_percent"] = snapshot.context_percent
+        result["tokens_per_second"] = snapshot.speed.tokens_per_second
+        result["speed_warning"] = snapshot.speed.warning
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 1 if snapshot.error else 0
     enable_dpi()

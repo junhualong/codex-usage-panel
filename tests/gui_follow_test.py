@@ -18,6 +18,7 @@ for session, total in ((A, usage()), (B, usage(4000, 3600, 400, 100))):
     path = day / f"rollout-example-{session}.jsonl"
     speed_usage = settled(output=total["output_tokens"])
     speed_usage["payload"]["thread_id"] = session
+    speed_usage["payload"]["usage"] = total
     path.write_bytes(line({"type": "session_meta", "payload": {"id": session}}) + line(started())
                      + line(generated()) + line(speed_usage) + line(event(total, total)))
     paths[session] = path
@@ -76,8 +77,9 @@ try:
     with paths[B].open("ab") as stream:
         next_speed = settled(10.1, 300, "response-two")
         next_speed["payload"]["thread_id"] = B
+        next_speed["payload"]["usage"] = usage(900, 600, 300, 90)
         stream.write(line(generated(8, 10)) + line(next_speed))
-        stream.write(line(event(usage(5000, 4500, 600, 100))))
+        stream.write(line(event(usage(4900, 4200, 700, 190), next_speed["payload"]["usage"])))
     until(lambda: app.snapshot.total.total_tokens == 5600)
     assert app.snapshot.speed.tokens_per_second == 150
     original_settings = (app.mode, app.theme_id, app.icon, app.topmost, app.zoom)

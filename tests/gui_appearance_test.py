@@ -31,13 +31,15 @@ class AppearanceGuiTests(unittest.TestCase):
     def test_footer_and_context_menus_select_independently(self):
         app = self.app
         app.set_expanded(True)
+        self.click(559, 300)
+        self.assertTrue(app.extra_details)
         for zoom in (.8, 1.0, 1.5):
             app.place_window(20, 20, scale=zoom)
             app.render()
             self.root.update_idletasks()
-            for kind, x in (("theme", 300), ("icon", 530)):
+            for kind, x in (("theme", 192), ("icon", 360)):
                 with patch.object(panel.ThemedMenu, "show") as popup:
-                    self.click(x, 349)
+                    self.click(x, app.view_height - 25)
                     popup.assert_called_once()
                 menu = app.appearance_menus[kind]
                 self.assertEqual(menu.index("end") + 1, len(THEMES if kind == "theme" else ICONS))
@@ -48,8 +50,12 @@ class AppearanceGuiTests(unittest.TestCase):
         with patch.object(panel.ThemedMenu, "show"):
             app.context_menu(SimpleNamespace(x_root=40, y_root=80))
         menu = app.context_popup
-        theme_menu = menu.nametowidget(menu.entrycget(2, "menu"))
-        icon_menu = menu.nametowidget(menu.entrycget(3, "menu"))
+        def submenu(prefix):
+            index = next(i for i in range(menu.index("end") + 1)
+                         if menu.type(i) == "cascade" and menu.entrycget(i, "label").startswith(prefix))
+            return menu.nametowidget(menu.entrycget(index, "menu"))
+        theme_menu = submenu("主题：")
+        icon_menu = submenu("图标：")
         self.assertEqual(str(theme_menu.entrycget(0, "variable")), str(app.theme_variable))
         self.assertEqual(str(icon_menu.entrycget(0, "variable")), str(app.icon_variable))
         icon_menu.invoke(list(ICONS).index("orbit"))
@@ -60,6 +66,8 @@ class AppearanceGuiTests(unittest.TestCase):
         app = self.app
         app.set_mode("last")
         app.set_expanded(True)
+        app.toggle_extra_details()
+        self.root.update_idletasks()
         before = (app.stats_text(), app.mode, app.path, app.follow_enabled, app.topmost,
                   app.zoom, app.compact_position, self.root.geometry())
         for icon in ICONS:
@@ -112,10 +120,10 @@ class AppearanceGuiTests(unittest.TestCase):
                     for scale in (.8, 1.25, 2.0):
                         app.scale = scale
                         app.fonts.clear()
-                        for expanded in (False, True):
-                            app.expanded = expanded
-                            height = app.EXPANDED_HEIGHT if expanded else app.BAR_HEIGHT
-                            self.root.geometry(f"{app.px(app.WIDTH)}x{app.px(height)}+20+50")
+                        for expanded, extra in ((False, False), (True, False), (True, True)):
+                            app.expanded, app.extra_details = expanded, extra
+                            height = app.view_height
+                            self.root.geometry(f"{app.px(app.view_width)}x{app.px(height)}+20+50")
                             scenario(app, "大数值")
                             boxes = []
                             for item in app.canvas.find_all():
@@ -123,7 +131,7 @@ class AppearanceGuiTests(unittest.TestCase):
                                     continue
                                 box = app.canvas.bbox(item)
                                 label = app.canvas.itemcget(item, "text")
-                                self.assertTrue(0 <= box[0] <= box[2] <= app.px(app.WIDTH), (theme, icon, label, box))
+                                self.assertTrue(0 <= box[0] <= box[2] <= app.px(app.view_width), (theme, icon, label, box))
                                 self.assertTrue(0 <= box[1] <= box[3] <= app.px(height), (theme, icon, label, box))
                                 for other in boxes:
                                     self.assertFalse(min(box[2], other[2]) > max(box[0], other[0]) and

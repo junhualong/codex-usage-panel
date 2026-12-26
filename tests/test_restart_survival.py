@@ -8,18 +8,22 @@ import shutil
 import subprocess
 import sys
 import time
+from uuid import uuid4
 from test_usage import panel, WORK, event, usage, line
 
-base = WORK / "restart-fixtures"
+base = WORK / "restart-fixtures" / uuid4().hex[:8]
 app_dir, state = base / "app", base / "state"
 app_dir.mkdir(parents=True, exist_ok=True)
 state.mkdir(parents=True, exist_ok=True)
-for name in ("usage_panel.py", "codex_autostart.py", "active_session.py", "generation_speed.py", "app_runtime.py", "launcher.py"):
+for name in ("usage_panel.py", "codex_autostart.py", "active_session.py", "generation_speed.py",
+             "app_runtime.py", "launcher.py", "session_cache.py", "panel_control.py", "panel_tray.py",
+             "panel_diagnostics.py", "panel_visuals.py", "panel_menu.py", "panel_icons.py"):
     shutil.copyfile(Path(panel.__file__).parent / name, app_dir / name)
 config = panel.load_config()
 source = base / "usage.jsonl"
 source.write_bytes(line(event(usage(), usage())))
-config.update(default_session=str(source), state_dir=str(state), auto_follow=False, sessions_root=str(base / "sessions"))
+config.update(default_session=str(source), state_dir=str(state), auto_follow=False, show_hotkey=False,
+              sessions_root=str(base / "sessions"))
 (app_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
 (state / "settings.json").write_text(json.dumps({"session": str(source), "x": 70, "y": 80, "topmost": False}), encoding="utf-8")
 spec = importlib.util.spec_from_file_location("restart_autostart", app_dir / "codex_autostart.py")

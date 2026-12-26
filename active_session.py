@@ -13,6 +13,8 @@ import sqlite3
 import time
 from urllib.parse import unquote, urlsplit
 
+from session_cache import file_rewritten
+
 
 ROUTE_EVENT = "[electron-message-handler] IAB_LIFECYCLE received browser sidebar owner sync "
 UUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
@@ -36,6 +38,8 @@ class Selection:
     desktop_pid: int | None = None
     navigation_timestamp: str = ""
     window_reason: str = ""
+    lookup: str = ""
+    index_total: int | None = None
 
 
 def parse_route_event(line, window_id=1):
@@ -194,10 +198,14 @@ def numeric_directories(parent):
         return []
 
 
-def dated_directories(root):
-    return sorted((day for year in numeric_directories(root)
-                   for month in numeric_directories(year)
-                   for day in numeric_directories(month)), reverse=True)
+def dated_directories(root, limit=None):
+    days = []
+    for year in sorted(numeric_directories(root), reverse=True):
+        for month in sorted(numeric_directories(year), reverse=True):
+            days.extend(sorted(numeric_directories(month), reverse=True))
+            if limit and len(days) >= limit:
+                return days[:limit]
+    return days
 
 
 class RouteLog:
@@ -206,24 +214,42 @@ class RouteLog:
         self.offset, self.pending, self.identity = 0, b"", None
         self.latest = None
         self.windows = {}
+        self.file_stamp = None
+        self.verify_at = 0
+        self.prefix = self.boundary = b""
+        self.discarding = False
 
     def poll(self):
         try:
             with self.path.open("rb") as stream:
                 stat = os.fstat(stream.fileno())
                 identity = (stat.st_dev, stat.st_ino)
-                if stat.st_size < self.offset or (self.identity is not None and identity != self.identity):
-                    self.offset, self.pending, self.latest = 0, b"", None
-                    self.windows = {}
+                now = time.monotonic()
+                if (stat.st_size < self.offset or (self.identity is not None and identity != self.identity)
+                        or file_rewritten(stream, stat, self.file_stamp, self.offset, self.prefix, self.boundary,
+                                          now >= self.verify_at)):
+                    self.__init__(self.path, self.window_id)
+                if now >= self.verify_at:
+                    self.verify_at = now + 15
                 self.identity = identity
+                self.file_stamp = (stat.st_size, stat.st_mtime_ns)
+                if self.offset == stat.st_size:
+                    return self.latest, False, ""
                 stream.seek(self.offset)
-                chunk = stream.read(4 * 1024 * 1024)
+                chunk = stream.read(min(stat.st_size - self.offset, 4 * 1024 * 1024))
+                if self.offset < 512:
+                    self.prefix = (self.prefix + chunk[:512])[:512]
+                self.boundary = (self.boundary + chunk[-512:])[-512:]
                 self.offset = stream.tell()
+                if self.discarding:
+                    _, newline, chunk = chunk.partition(b"\n")
+                    self.discarding = not newline
                 lines = (self.pending + chunk).split(b"\n")
                 self.pending = lines.pop()
                 # Desktop log lines are bounded; avoid retaining huge unrelated output.
                 if len(self.pending) > 2 * 1024 * 1024:
                     self.pending = b""
+                    self.discarding = True
                 for raw in lines:
                     if not any(marker in raw for marker in (b"owner sync ", b"rendererWindowAppearance=",
                                                            b"[window-manager]", b"removed browser session window ")):
@@ -247,29 +273,81 @@ class SessionResolver:
     def __init__(self, sessions_root):
         self.root = Path(sessions_root)
         self.cache = {}
-        self.databases = sorted(self.root.parent.glob("state_*.sqlite"),
-                                key=lambda p: int(p.stem.split("_")[-1]) if p.stem.split("_")[-1].isdigit() else 0,
-                                reverse=True)
+        self.rejected = {}
+        self.lookup, self.error, self.index_total = "", "", None
+        self.missing_id, self.next_lookup, self.attempts = "", 0, 0
+        self.missing_path = None
+
+    def retry(self):
+        self.missing_id, self.next_lookup, self.attempts = "", 0, 0
+        self.missing_path = None
+
+    def reject(self, session_id, path, identity, stamp):
+        self.cache.pop(session_id, None)
+        self.rejected[session_id] = (Path(path), identity, stamp)
+        self.retry()
+
+    def available(self, session_id, path):
+        try:
+            stat = path.stat()
+            if self.rejected.get(session_id) == (path, (stat.st_dev, stat.st_ino),
+                                                  (stat.st_size, stat.st_mtime_ns)):
+                self.error = "日志会话标识与导航目标不一致，正在重新定位"
+                return False
+            if path.is_file():
+                self.cache[session_id] = path
+                self.rejected.pop(session_id, None)
+                self.error, self.lookup, self.index_total = "", "log", None
+                self.retry()
+                return True
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            self.error = f"无法访问会话文件（{type(exc).__name__}）"
+        return False
 
     def resolve(self, session_id):
         cached = self.cache.get(session_id)
-        if cached and cached.is_file():
+        if cached and session_id not in self.rejected and cached.is_file():
+            self.error, self.lookup, self.index_total = "", "log", None
+            self.retry()
             return str(cached)
-        for database in self.databases[:1]:
+        now = time.monotonic()
+        if self.missing_id != session_id:
+            self.retry()
+        elif now < self.next_lookup:
+            if self.missing_path and self.available(session_id, self.missing_path):
+                return str(self.cache[session_id])
+            return ""
+        self.error, self.lookup, self.index_total = "", "waiting", None
+        self.missing_path = None
+        databases = sorted(self.root.parent.glob("state_*.sqlite"),
+                           key=lambda p: int(p.stem.split("_")[-1]) if p.stem.split("_")[-1].isdigit() else 0,
+                           reverse=True)
+        for database in databases[:1]:
             connection = None
             try:
                 connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.15)
-                row = connection.execute("SELECT rollout_path FROM threads WHERE id = ?", (session_id,)).fetchone()
-                if row and row[0]:
+                connection.execute("PRAGMA query_only = ON")
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(threads)")}
+                fields = [key if key in columns else "NULL" for key in ("tokens_used", "updated_at", "archived")]
+                row = connection.execute("SELECT rollout_path, " + ", ".join(fields) +
+                                         " FROM threads WHERE id = ?", (session_id,)).fetchone()
+                if row and isinstance(row[0], str) and row[0]:
                     value = row[0]
                     if value.startswith("\\\\?\\"):
                         value = value[4:]
                     path = Path(value)
-                    if path.is_file():
-                        self.cache[session_id] = path
+                    if self.available(session_id, path):
                         return str(path)
-            except (sqlite3.Error, OSError):
-                pass
+                    self.missing_path = path
+                if row:
+                    if type(row[1]) is int and row[1] > 0:
+                        self.index_total, self.lookup = row[1], "index"
+                    elif row[3] or (type(row[2]) is int and row[2] < time.time() - 86400):
+                        self.lookup = "missing"
+            except (sqlite3.Error, OSError) as exc:
+                self.error = f"无法读取会话索引（{type(exc).__name__}）"
             finally:
                 if connection:
                     connection.close()
@@ -280,14 +358,21 @@ class SessionResolver:
             candidates = [self.root / (created + timedelta(days=delta)).strftime("%Y/%m/%d") for delta in (0, -1, 1)]
         except (ValueError, OverflowError, OSError):
             pass
-        candidates.extend(dated_directories(self.root)[:3])
+        candidates.extend(dated_directories(self.root, 3))
+        candidates.append(self.root.parent / "archived_sessions")
         for directory in dict.fromkeys(candidates):
             if directory.is_symlink() or directory.is_junction():
                 continue
             for path in directory.glob(f"rollout-*-{session_id}.jsonl"):
-                if path.is_file() and not path.is_symlink():
-                    self.cache[session_id] = path
+                if not path.is_symlink() and self.available(session_id, path):
                     return str(path)
+        if session_id in self.rejected and not self.error:
+            self.error = "日志会话标识与导航目标不一致，正在重新定位"
+        if self.error:
+            self.lookup, self.index_total = "error", None
+        self.missing_id = session_id
+        self.next_lookup = now + (0.5, 1, 2, 5, 10)[min(self.attempts, 4)]
+        self.attempts += 1
         return ""
 
 
@@ -306,7 +391,7 @@ class DesktopSessionFollower:
 
     def discover(self):
         candidates, live = [], {}
-        for day in dated_directories(self.log_root)[:4]:
+        for day in dated_directories(self.log_root, 4):
             for path in day.glob("codex-desktop-*-t0-*.log"):
                 match = LOG_NAME.fullmatch(path.name)
                 if not match or path.is_symlink():
@@ -388,9 +473,17 @@ class DesktopSessionFollower:
             return self.state
         stamp, (route, source_log) = route_event
         session_id, message = classify_route(route)
+        if isinstance(self.resolver, SessionResolver) and (self.state.session_id != session_id
+                or self.state.navigation_timestamp != stamp.isoformat() or self.state.window_id != window):
+            self.resolver.retry()
         path = self.resolver.resolve(session_id) if session_id else ""
         if session_id and not path:
-            message = "已跟随当前聊天，等待本地用量日志"
+            lookup = getattr(self.resolver, "lookup", "waiting")
+            message = {"index": "历史日志不可用，仅显示索引中的累计用量，非实时",
+                       "missing": "未找到历史会话日志，正在定期重新定位"}.get(
+                           lookup, "已跟随当前聊天，等待本地用量日志")
+            metadata.update(lookup=lookup, index_total=getattr(self.resolver, "index_total", None),
+                            error=getattr(self.resolver, "error", ""))
         self.state = Selection(session_id, path, route, message, source_log,
                                navigation_timestamp=stamp.isoformat(), **metadata)
         return self.state

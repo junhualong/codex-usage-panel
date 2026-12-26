@@ -5,7 +5,7 @@ import unittest
 from PIL import ImageChops, ImageColor
 
 from panel_icons import frame_for, render_icon
-from panel_visuals import ICONS, THEMES
+from panel_visuals import ICONS, ICON_PERIODS, THEMES
 
 
 class IconRasterTests(unittest.TestCase):
@@ -52,13 +52,29 @@ class IconRasterTests(unittest.TestCase):
             self.assertLess(changed[3], frame.size[1] / 2)
 
     def test_rotation_period_reuses_frames_without_accumulating_blur(self):
-        for icon, period, limit in (("gear", 2, 32), ("orbit", 6, 96)):
+        cycles = [("gear", 2, 32), ("orbit", 6, 96)]
+        cycles.extend((key, seconds, 48) for key, seconds in ICON_PERIODS.items())
+        for icon, period, limit in cycles:
             frames = {frame_for(icon, .8, "生成中", i*.02, THEMES["nebula"]) for i in range(1200)}
             self.assertLessEqual(len(frames), limit)
             first = frame_for(icon, .8, "生成中", .38, THEMES["nebula"])
             repeated = frame_for(icon, .8, "生成中", .38 + period*100, THEMES["nebula"])
             self.assertEqual(first, repeated)
             self.assertEqual(render_icon(first).tobytes(), render_icon(repeated).tobytes())
+
+    def test_mini_and_menu_shapes_remain_distinct_and_inside_bounds(self):
+        for theme in THEMES.values():
+            for scale in (18/44, .5):
+                shapes = set()
+                for key in ICONS:
+                    image = render_icon(frame_for(key, scale, "等待新的调用", 0, theme, False))
+                    alpha = image.getchannel("A")
+                    mask = alpha.point(lambda value: 255 if value >= 128 else 0)
+                    x1, y1, x2, y2 = mask.getbbox()
+                    self.assertGreaterEqual(min(x1, y1, image.width-x2, image.height-y2), 1, key)
+                    self.assertGreater(mask.histogram()[255], 25, key)
+                    self.assertNotIn(image.tobytes(), shapes, key)
+                    shapes.add(image.tobytes())
 
 
 if __name__ == "__main__":

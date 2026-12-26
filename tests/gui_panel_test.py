@@ -15,10 +15,11 @@ BASE = WORK / "panel-ui-fixtures"
 LONG_TITLE = "一个包含中文与 English 的很长聊天名称：界面排版和缓存用量验证 / " * 8
 
 
-def make_panel(name):
+def make_panel(name, settings=None):
     state_dir = BASE / name
     state_dir.mkdir(parents=True, exist_ok=True)
-    (state_dir / "settings.json").write_text("{}", encoding="utf-8")
+    (state_dir / "settings.json").write_text(json.dumps(settings if settings is not None else {
+        "layout": "standard", "background_style": "glass"}), encoding="utf-8")
     config = {"default_session": str(BASE / "synthetic.jsonl"),
               "sessions_root": str(BASE / "sessions"), "refresh_ms": 1000, "auto_follow": False}
     root = tk.Tk()
@@ -28,7 +29,7 @@ def make_panel(name):
     app.poll_job = None
     app.snapshot = sample()
     app.titles = {app.snapshot.session_id: LONG_TITLE}
-    root.geometry(f"{app.px(app.WIDTH)}x{app.px(app.BAR_HEIGHT)}+40+80")
+    root.geometry(f"{app.px(app.view_width)}x{app.px(app.view_height)}+40+80")
     app.render()
     root.update()
     return root, app
@@ -83,8 +84,8 @@ class PanelGuiTests(unittest.TestCase):
         app = self.app
         app.set_expanded(True)
         with patch.object(panel.ThemedMenu, "show") as popup:
-            for x in (280, 361):
-                self.click(x, 28)
+            for x in (36, 86):
+                self.click(x, 199)
                 self.assertIsNone(app.drag_origin)
                 menu = app.scope_menu
                 self.assertEqual(menu.entrycget(0, "label"), "会话累计")
@@ -95,15 +96,18 @@ class PanelGuiTests(unittest.TestCase):
         speed = self.text("speed_value")
         app.scope_menu.invoke(1)
         self.assertEqual(app.mode, "last")
-        self.assertEqual(self.text("compact_total"), ["3.4K"])
+        self.assertEqual(self.text("total_value"), ["3,413"])
         self.assertEqual(self.text("input_value"), ["2,000"])
         self.assertEqual(self.text("cache_rate"), ["50.0%"])
-        self.assertEqual(self.text("usage_scope"), ["最近调用用量 · tokens"])
+        self.assertEqual(self.text("usage_scope"), ["最近调用"])
         self.assertIn("最近调用", app.usage_hint())
         self.assertIn("最近调用", app.cache_hint())
         self.assertEqual(self.text("speed_value"), speed)
         saved = json.loads((app.state_dir / "settings.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["mode"], "last")
+        app.set_expanded(False)
+        self.assertEqual(self.text("compact_total"), ["3.4K"])
+        app.set_expanded(True)
         app.scope_menu.invoke(0)
         self.assertEqual(self.text("input_value"), ["20,000"])
         self.assertEqual(self.text("cache_rate"), ["80.0%"])
@@ -112,7 +116,7 @@ class PanelGuiTests(unittest.TestCase):
         app = self.app
         app.set_expanded(True)
         app.set_mode("last")
-        self.click(app.WIDTH - 67, 349)
+        self.click(476, 300)
         copied = self.root.clipboard_get()
         self.assertEqual(copied, app.stats_text())
         self.assertIn("统计范围：最近调用", copied)
@@ -142,7 +146,7 @@ class PanelGuiTests(unittest.TestCase):
         self.assertEqual(app.button_fills["pin"], app.background)
         self.click(846, 28)
         self.assertTrue(app.expanded)
-        self.click(846, 28)
+        self.click(542, 23)
         self.assertFalse(app.expanded)
 
     def test_states_and_idle_time_refresh_keep_last_record(self):
@@ -155,8 +159,9 @@ class PanelGuiTests(unittest.TestCase):
             if name == "读取失败":
                 self.assertIn("拒绝访问", self.text("reason")[0])
             if name in ("等待会话", "读取中", "等待统计", "读取失败"):
-                self.assertEqual(self.text("compact_total"), ["—"])
+                self.assertEqual(self.text("total_value"), ["—"])
         scenario(app, "空闲")
+        app.toggle_extra_details()
         stamp = app.snapshot.timestamp
         with patch.object(panel, "data_age", return_value="5 分钟前"):
             app.tick()
@@ -183,6 +188,11 @@ class PanelGuiTests(unittest.TestCase):
         app.follow_selection = Selection(session_id=sample().session_id, path=str(app.path))
         app.start_reader()
         _, app.snapshot = app.queue.get(timeout=2)
+        self.assertEqual(app.state()[0], "读取中")
+        self.assertTrue(app.snapshot.missing_file)
+        deadline = time.monotonic() + 3
+        while app.snapshot.loading and time.monotonic() < deadline:
+            _, app.snapshot = app.queue.get(timeout=2)
         app.stop.set()
         self.assertEqual(app.state()[0], "读取失败")
         self.assertEqual(app.snapshot.session_id, sample().session_id)
@@ -197,7 +207,7 @@ class PanelGuiTests(unittest.TestCase):
             for expanded in (False, True):
                 app.expanded = expanded
                 height = app.EXPANDED_HEIGHT if expanded else app.BAR_HEIGHT
-                self.root.geometry(f"{app.px(app.WIDTH)}x{app.px(height)}+20+50")
+                self.root.geometry(f"{app.px(app.view_width)}x{app.px(height)}+20+50")
                 for name in ("等待会话", "读取中", "等待统计", "生成中", "空闲", "读取失败", "大数值"):
                     scenario(app, name)
                     boxes = []
@@ -207,7 +217,7 @@ class PanelGuiTests(unittest.TestCase):
                         box = app.canvas.bbox(item)
                         text = app.canvas.itemcget(item, "text")
                         self.assertGreaterEqual(box[0], 0, (scale, text, box))
-                        self.assertLessEqual(box[2], app.px(app.WIDTH), (scale, text, box))
+                        self.assertLessEqual(box[2], app.px(app.view_width), (scale, text, box))
                         self.assertGreaterEqual(box[1], 0, (scale, text, box))
                         self.assertLessEqual(box[3], app.px(height), (scale, text, box))
                         for other, label in boxes:
@@ -216,7 +226,7 @@ class PanelGuiTests(unittest.TestCase):
                         boxes.append((box, text))
                     checked.append([scale, expanded, name])
                 with patch.object(panel.ThemedMenu, "show") as popup:
-                    self.click(361, 28)
+                    self.click(86, 199) if expanded else self.click(361, 28)
                     popup.assert_called_once()
                 if expanded:
                     self.assertIn(LONG_TITLE, app.follow_hint())

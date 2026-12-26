@@ -12,7 +12,7 @@ def luminance(color):
 
 class AppearanceTests(unittest.TestCase):
     def test_all_icons_accept_every_theme_without_pairing(self):
-        self.assertEqual(len(ICONS), 5)
+        self.assertEqual(len(ICONS), 11)
         self.assertEqual(len(THEMES), 6)  # Existing blue-gray plus five new themes.
         for theme in THEMES:
             for icon in ICONS:
