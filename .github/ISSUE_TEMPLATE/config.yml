@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 使用说明与常见操作
+    url: https://github.com/junhualong/codex-usage-panel#readme
+    about: 查看安装、升级、统计口径和诊断方法
+  - name: 隐私与反馈脱敏
+    url: https://github.com/junhualong/codex-usage-panel/blob/main/PRIVACY.md
+    about: 了解读取范围、保存位置和分享前的检查步骤

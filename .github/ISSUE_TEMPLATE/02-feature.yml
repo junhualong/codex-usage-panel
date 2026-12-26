@@ -1,0 +1,37 @@
+name: 功能建议
+description: 说明使用场景、遇到的困难和期望的改进
+title: "[建议] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        建议会公开展示。请使用虚构场景和示例数字，无需上传真实聊天、原始日志、配置或凭据。
+        [查看现有功能](https://github.com/junhualong/codex-usage-panel#readme) · [隐私说明](https://github.com/junhualong/codex-usage-panel/blob/main/PRIVACY.md)
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景和困难
+      description: 通常在什么情况下使用面板？当前哪一步不方便？
+      placeholder: 例如使用迷你横条时，我经常要展开明细才能看到某个数值。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 希望怎样改进
+      description: 希望在哪里操作，看到什么结果？可以举一个具体例子。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 当前做法和需要保留的行为（可选）
+      description: 有哪些现有习惯、布局、快捷键或设置需要兼容？
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 公开前检查
+      options:
+        - label: 我已检查标题、正文及附件，已移除聊天内容、会话标识、本机路径和凭据。
+          required: true

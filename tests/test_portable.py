@@ -1,4 +1,5 @@
 """Exercise the actual EXE from an extracted Chinese/space path and fresh profile."""
+import argparse
 import hashlib
 import json
 import os
@@ -12,10 +13,15 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from app_runtime import VERSION
 from codex_autostart import process_in_job
+from tools.build_windows import output_path
 
-archive = ROOT / "dist" / f"CodexUsagePanel-v{VERSION}-windows-x64.zip"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--preview", action="store_true", help="Test the separate preview ZIP")
+archive = output_path(preview=parser.parse_args().preview)
+checksum = (archive.parent / "SHA256SUMS.txt").read_text(encoding="ascii").strip()
+if checksum != f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}":
+    raise RuntimeError("ZIP name or SHA-256 mismatch")
 base = ROOT / ".local" / "tests" / ("便携 测试-" + uuid.uuid4().hex[:8])
 app_dir = base / "应用 文件夹"
 profile = base / "用户 数据"

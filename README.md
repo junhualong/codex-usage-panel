@@ -1,8 +1,36 @@
 # Codex 实时用量面板
 
-Windows 桌面上的 Codex 本地用量面板自动跟随当前聊天，横条显示均速、用量和缓存命中率。展开明细还可查看本轮用量、上下文占用估算和压缩次数。程序可随 Codex 打开、关闭，并保留面板位置和显示偏好。
+在 Windows 桌面上查看当前 Codex 聊天的均速、用量和缓存命中率。面板可随 Codex 打开和关闭，自动跟随当前聊天，记住窗口位置和显示偏好。
 
-这是独立辅助工具，与 OpenAI 没有隶属关系。统计来自本机日志；不需要 API Key，程序运行时不发送网络请求。
+**[下载 v1.0.8 · Windows x64](https://github.com/junhualong/codex-usage-panel/releases/download/v1.0.8/CodexUsagePanel-v1.0.8-windows-x64.zip)**　[发布记录与校验](https://github.com/junhualong/codex-usage-panel/releases/tag/v1.0.8)　[隐私说明](PRIVACY.md)　[反馈问题或建议](https://github.com/junhualong/codex-usage-panel/issues/new/choose)　[MIT 许可证](LICENSE)
+
+这是独立辅助工具，与 OpenAI 没有隶属关系。统计在本机完成，无需 API Key。面板运行时不主动联网。
+
+## 界面预览
+
+**迷你横条**　点“总 / 次”切换统计范围，点 `⋯` → “展开明细”，按 `Esc` 回到原位置。
+
+![迷你横条。左起为齿轮图标、均速、会话总量、缓存命中率和更多菜单](docs/screenshots/mini.png)
+
+**轻量分栏**　第一排固定显示本轮用量、上下文占用估算和压缩次数。下方按选中的范围显示细项。
+
+![深色明细面板。示例本轮用量 761,778 tokens，上下文占用约 66.3%，本轮压缩 1 次，会话共 6 次](docs/screenshots/details.png)
+
+<details>
+<summary>查看更多明细、浅色主题和 11 款图标</summary>
+
+点“更多”查看未缓存输入、数据时间和最近调用耗时。示例使用曜石灰主题和芯片图标。
+
+![展开更多后的明细与底部主题、图标、复制脱敏统计入口](docs/screenshots/more.png)
+
+右键可分别切换主题和图标。下面是雾凇白搭配监听耳机，以及可预览造型的图标菜单。
+
+![雾凇白主题与监听耳机图标](docs/screenshots/light.png)
+![图标菜单，含终端光标、微型机器人、数据脉冲、轨道星核、齿轮核心、芯片、监听耳机、小猫、小火箭、热咖啡和指南针](docs/screenshots/icons.png)
+
+</details>
+
+以上截图来自真实面板窗口，聊天名称和数字均为演示数据。默认缩放下迷你横条为 360 × 34，常用明细为 604 × 322。
 
 ## 直接使用（推荐）
 
@@ -15,7 +43,7 @@ Windows 桌面上的 Codex 本地用量面板自动跟随当前聊天，横条�
 
 **不要只复制 EXE。** 同目录的 `_internal` 是运行所需组件。更新时先用“停止面板与监听”，再完整替换程序文件夹。移动目录前先取消旧位置的自动启动，再从新位置启用；不同安装的启动项不会相互覆盖。
 
-项目：[junhualong/codex-usage-panel](https://github.com/junhualong/codex-usage-panel)。从 [Releases](https://github.com/junhualong/codex-usage-panel/releases) 下载便携 ZIP，旧版本也保留在该页面；源码的“Download ZIP”不能代替便携包。仓库也提供手动运行的 GitHub Actions 构建流程，产物在该次运行的 Artifacts 中。
+日常使用请下载 [Releases](https://github.com/junhualong/codex-usage-panel/releases) 中的便携包。旧版本可在同一页面找到。GitHub 的 “Download ZIP” 只含源码，Actions 中的手动构建供验证使用。
 
 当前构建未做数字签名。下载后可在 ZIP 所在目录打开 PowerShell，执行下面的命令，将结果中的 `Hash` 与同一发布页的 [SHA256SUMS.txt](https://github.com/junhualong/codex-usage-panel/releases/download/v1.0.8/SHA256SUMS.txt) 对照。若不一致，请勿运行。
 
@@ -58,14 +86,17 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\CodexUsagePanel-v1.0.8-windows-x64
 - 悬停或打开菜单时可自动加深到 90%，展开明细时保持 90%；“悬停加深背景”可关闭，保存的常驻透明度不变。雾凇白保持实色以保证深色文字清楚；系统关闭透明效果、启用高对比度或接口不可用时也回退实色，菜单与诊断说明实际状态。
 - 默认全局唤回键为 `Ctrl+Alt+U`。高级配置 `show_hotkey` 可改为其他组合（例如 `Ctrl+Shift+F10`），或设为 `false` 禁用；修改后重启监听。快捷键已占用或格式错误时托盘和统计继续工作，具体原因显示在运行诊断中。
 
-## v1.0.7 更新：主窗口自动识别
+<details>
+<summary>历史更新记录（v1.0.1 至 v1.0.7）</summary>
+
+### v1.0.7 更新 · 主窗口自动识别
 
 - 根据本机导航日志中的主窗口类型、焦点及关闭事件，自动跟随最近活动的 Codex 主窗口；窗口编号变化或原窗口关闭后重新选择。多个主窗口切换焦点时使用各自已记录的聊天；切到其他应用时保持最近活动的主窗口，辅助窗口和后台回复不改变选择。
 - 原窗口关闭且没有可用主窗口时清空旧会话，显示等待；新窗口尚无导航记录时不沿用旧聊天的数据。“重新识别聊天”也会重新识别主窗口，无需手工修改编号。
 - “运行状态与诊断”显示实际监听窗口编号、桌面进程、识别依据及最近导航记录时间；跟随状态悬浮说明也显示窗口编号。窗口切换记录写入数据目录的 `panel-follow.log`，不重复记录每次轮询。
 - 保留现有配置和显示偏好。旧的 `follow_window_id` 只在日志缺少主窗口元数据时作为兼容后备值，不覆盖已识别的主窗口；统计、缓存命中率和均速计算不变。
 
-## v1.0.6 更新
+### v1.0.6 更新
 
 - 托盘由现有后台监听进程管理。可显示／隐藏面板、找回到鼠标所在屏幕、打开运行诊断或启动设置，以及退出面板与监听。隐藏不停止统计；关闭 Codex 时隐藏的面板也会退出。原来的关闭按钮仍只关闭面板，本次 Codex 打开期间不会自动反复弹出，可从托盘重新显示。
 - “运行状态与诊断”可从托盘、面板右键菜单或启动设置进入，显示当前聊天、跟随方式、线程检查结果、实际读取错误和读取进度缓存。状态上报时间、最近检查／成功时间与用量“数据时间”分别展示；正常空闲不会因为统计较旧而被判为故障。
@@ -75,7 +106,7 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\CodexUsagePanel-v1.0.8-windows-x64
 - 修复置顶横条遮挡右键菜单的问题：主菜单及子菜单保持在面板上方，统计刷新和图标动画期间继续维护层级。菜单优先在面板下方展开，下方空间不足时改到上方，保留约 8 个逻辑像素间距；子菜单根据屏幕边缘左右展开，并尽量与主菜单保持在面板同侧。空间不足时保留可见菜单区域和滚动操作，原有置顶设置不变。
 - 程序仍只在本机读取数据，不访问网络；保留原有统计口径、自动跟随和用户设置，旧版本继续在 Releases 中提供。
 
-## v1.0.5 更新
+### v1.0.5 更新
 
 - 在明细底部或右键菜单中分别选择“主题”和“图标”，选项带当前标记，立即生效并保存；切换任一项保留另一项，重启后恢复原组合。
 - 主题保留“蓝灰经典”，新增曜石灰、雾凇白、松石青、星云紫、暖砂金；五种图标为终端光标、微型机器人、数据脉冲、轨道星核、齿轮核心。共可自由组合 30 种外观。
@@ -84,7 +115,7 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\CodexUsagePanel-v1.0.8-windows-x64
 - 五种图标使用 6 倍分辨率绘制后抗锯齿缩小，按当前 DPI 与缩放重新生成；圆角短齿、独立轨道星核和统一笔画改善最小 80% 尺寸的辨识度。动效复用有上限的帧缓存，遵循系统动画偏好。
 - 统计范围、主题、图标及右键菜单统一使用主题色弹层和低对比度细边，去除 Windows 原生菜单的亮白外框；保留选中标记、悬停反馈、键盘导航及 Esc/点击外部关闭，靠近屏幕边缘时自动调整位置。
 
-## v1.0.4 更新
+### v1.0.4 更新
 
 - B 版界面：蓝灰毛玻璃配合矢量机器人，空闲眨眼、生成中轻微点头、读取失败时琥珀色静止；悬停查看实际状态，动画不表示实时生成速度。
 - 缩小时保留清晰字号；100% DPI 下最小横条约 730×45，标签至少 12、核心数字至少 16 逻辑像素，极大数值在横条使用科学计数法，明细和复制仍保留精确值。
@@ -93,27 +124,38 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\CodexUsagePanel-v1.0.8-windows-x64
 - 修复其他应用在前台时启动面板可能误选 Codex 同名辅助进程、停留在等待会话的问题。
 - 保留统计口径、自动跟随、拖动缩放、工作区边界限制、底部向上展开和收起位置恢复；旧版本继续保留在 Releases。
 
-## v1.0.3 更新
+### v1.0.3 更新
 
 - 移动、缩放及展开面板时限制在显示器可用工作区内；启动或屏幕布局变化后自动找回越界窗口。
 - 四条边和四个角均可拖动，文字、数值和按钮按比例缩放；右下角增加缩放标记。
 - 保存窗口大小，右键菜单增加“恢复默认大小”；保留靠近底部向上展开和收起后的紧凑位置恢复。
 - 保留统计口径、自动跟随和 v1.0.2 的自动启动修复；升级仍采用停止监听后完整替换程序文件夹的方式。
 
-## v1.0.2 更新
+### v1.0.2 更新
 
 - 修复从部分应用环境启用自动启动后，程序显示已注册、但 Windows 登录时没有启动监听的问题。
 - 自动启动项通过 Windows WMI 读写并复核，启用状态以 Windows 实际可见的记录为准；保留不同安装之间的冲突保护。
 - 增加独立 Windows 进程验证，覆盖注册、重复启用和取消；沿用原有面板、统计计算及 Codex 打开/关闭联动。
 - 升级后，在新入口中重新勾选自动启动一次；也可执行 `CodexUsagePanel.exe --install`，然后执行 `CodexUsagePanel.exe --start`。
 
-## v1.0.1 更新
+### v1.0.1 更新
 
 - 统计范围改为“会话累计 / 最近调用”菜单，均速口径、缓存率与复制内容更明确。
 - 重组输入/输出明细，增加数据时间、统计口径提示、复制反馈及置顶选中样式。
 - 区分等待、读取、生成、空闲和读取失败，异常时保留已识别的聊天名称。
 - 修复屏幕底部点击展开后收起的位置恢复，并避免拖动释放时误触按钮。
 - 保留原有统计计算、自动跟随、启动/关闭联动和用户设置；升级仍使用完整替换程序文件夹的方式。
+
+</details>
+
+## 隐私与反馈
+
+面板以只读方式访问 Codex 日志和索引。解析过程中可能接触含有聊天正文的日志行。本机的状态、设置和错误文件可能含聊天名称、路径、标识和时间。隐藏面板仍会读取日志，停止读取请在启动设置中选择“停止面板与监听”。[查看完整的数据范围、保存位置和清理方法](PRIVACY.md)
+
+- [报告问题](https://github.com/junhualong/codex-usage-panel/issues/new?template=01-bug.yml)　写明面板版本、Windows 版本、复现步骤和实际结果。必要时使用“复制脱敏诊断”或“复制脱敏统计”，粘贴前再检查数值和时间。
+- [提出功能建议](https://github.com/junhualong/codex-usage-panel/issues/new?template=02-feature.yml)　说明使用场景、遇到的困难和希望看到的效果，可用虚构示例说明。
+
+GitHub Issues 是公开的。请勿上传原始聊天、日志、数据库、配置、普通复制结果、命令行诊断报告或未经遮挡的截图。
 
 ## 自动识别与设置
 
@@ -123,7 +165,7 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\CodexUsagePanel-v1.0.8-windows-x64
 - Codex 导航日志：`%LOCALAPPDATA%\Codex\Logs`。
 - 工具配置和状态：`%LOCALAPPDATA%\CodexUsagePanel`。
 
-运行设置、窗口位置、诊断日志均写入用户目录，不写进程序安装目录。可从启动设置中打开配置目录。便携包不包含作者的聊天、配置、账户或快捷方式。
+便携版默认把设置、状态和诊断日志写入用户目录。可从启动设置中打开配置目录。便携包只附示例配置。
 
 高级用户可修改生成的 `config.json`；空字符串表示自动识别：
 
@@ -132,12 +174,14 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\CodexUsagePanel-v1.0.8-windows-x64
 | `codex_home` | 自定义 Codex 数据目录；空值时优先使用 `CODEX_HOME` |
 | `sessions_root` | 自定义会话日志目录，优先于 `codex_home` |
 | `desktop_logs_root` | 自定义桌面导航日志目录 |
+| `state_dir` | 自定义状态、偏好和诊断日志目录。命令行 `--data-dir` 会同时指定配置和状态目录 |
+| `default_session` | 关闭自动跟随后使用的固定会话文件。已保存的固定会话选择优先 |
 | `refresh_ms` | 日志检查间隔，250～60000 毫秒，默认 1000 |
 | `auto_follow` | 自动跟随当前本地聊天，默认 true |
 | `follow_window_id` | 旧格式日志缺少主窗口元数据时的兼容编号，默认 1；识别到主窗口后自动选择 |
 | `show_hotkey` | 全局唤回组合，默认 `Ctrl+Alt+U`；支持 Ctrl/Alt/Shift/Win + 字母、数字或 F1～F24；`false` 禁用 |
 
-路径支持 `%环境变量%` 和 `~`。修改配置后停止监听并重新启动。源代码模式下，如果项目根目录已经有 `config.json`，会优先保留其配置和旧状态位置，不自动覆盖。
+路径支持 `%环境变量%` 和 `~`。修改配置后停止监听并重新启动。源码模式优先读取已存在的项目根目录 `config.json`，未指定 `state_dir` 时仍使用默认的用户状态目录。
 
 ## 面板和统计口径
 
@@ -201,22 +245,29 @@ python -B -X utf8 launcher.py
 
 ## 构建便携包
 
-在仓库目录建立本地构建环境：
+在 Windows x64 上使用带 Tk 的 Python 3.12.10。在仓库根目录执行以下命令，生成与正式包分开的预览构建。
 
 ```powershell
 python -m venv .local\build-venv
 .\.local\build-venv\Scripts\python.exe -m pip install -r requirements-build.txt
 .\.local\build-venv\Scripts\python.exe -B -X utf8 tools\run_tests.py
-.\.local\build-venv\Scripts\python.exe -B -X utf8 tools\build_windows.py
+.\.local\build-venv\Scripts\python.exe -m pip check
+.\.local\build-venv\Scripts\python.exe -B -X utf8 tools\build_windows.py --preview --smoke-test
 ```
 
-构建产物：
+预览构建写入 `dist/preview/`，包含完整的 `CodexUsagePanel/` 目录、名称带 `-preview-` 的 ZIP 和专用 `SHA256SUMS.txt`。`--smoke-test` 会在临时目录解压新包，用独立配置运行一次 `--inspect`，不启动监听或注册登录启动。
 
-- `dist/CodexUsagePanel/`：可直接运行的完整文件夹。
-- `dist/CodexUsagePanel-v1.0.8-windows-x64.zip` 为当前版本的本地构建产物。
-- `dist/SHA256SUMS.txt`：ZIP 的 SHA-256 校验值。
+在干净的工作副本中，不传 `--preview` 会沿用 `dist/CodexUsagePanel/`、`dist/CodexUsagePanel-v版本号-windows-x64.zip` 和 `dist/SHA256SUMS.txt`。`--tag v版本号` 要求标签与 `app_runtime.py` 的 `VERSION` 一致。若同名正式 ZIP 已存在，构建会停止。需要重复测试时请使用预览构建。
 
-构建只收集程序、运行时和允许分发的说明文件，并检查个人配置、会话日志是否误入包。中间文件放在 `.local/build`；`.local`、`dist`、本机配置和快捷方式都被 Git 忽略。第三方许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，本项目自身的开源许可证尚未选择。
+[Windows 构建工作流](https://github.com/junhualong/codex-usage-panel/actions/workflows/build-windows.yml) 支持手动运行和推送 `v*` 标签。手动运行生成预览包，标签构建校验版本。两者均检查依赖、运行逻辑测试、核验压缩包并试运行 EXE，只上传本次 ZIP 和校验文件到 Actions 的 Artifacts。工作流只有仓库读取权限，不创建或覆盖 Release。
+
+中间文件位于 `.local/build`。构建只收集程序、运行时、示例配置、文档、配套截图和许可证，发现本机配置、会话或日志文件时会停止。不同环境构建的压缩包可能不同，请始终使用同批次的校验文件。
+
+## 许可证
+
+本项目的原创代码、图标和文档采用 [MIT 许可证](LICENSE)。允许使用、修改、再分发和商用，分发全部或实质性部分时请保留版权及许可声明。第三方组件请参阅 [第三方许可说明](THIRD_PARTY_NOTICES.md) 和便携包内的 `licenses/`。
+
+当前主分支的构建包含 `LICENSE`、`PRIVACY.md` 和预览图。已发布的 [v1.0.8](https://github.com/junhualong/codex-usage-panel/releases/tag/v1.0.8) 保持原始文件和校验值，包内文档为发布时的版本。
 
 ## 验证和诊断
 
@@ -238,10 +289,12 @@ python -B -X utf8 tests\gui_window_test.py
 python -B -X utf8 tests\test_panel_geometry.py
 python -B -X utf8 tests\test_restart_survival.py
 python -B -X utf8 tests\test_startup_registration.py
-python -B -X utf8 tests\test_portable.py
+python -B -X utf8 tests\test_portable.py --preview
 ```
 
-其中进程生命周期的源码测试使用常规 Python 安装运行；虚拟环境的 `pythonw.exe` 重定向进程会改变测试中的 PID 关系。重启生存测试要求 Codex 保持打开，只结束自己创建的测试 Job，不关闭真实 Codex。便携包测试需先完成构建。
+其中进程生命周期的源码测试使用常规 Python 安装运行，虚拟环境的 `pythonw.exe` 重定向进程会改变测试中的 PID 关系。重启生存测试要求 Codex 保持打开，只结束自己创建的测试 Job，不关闭真实 Codex。
+
+`test_portable.py --preview` 使用前面生成的预览包，不加 `--preview` 时使用 `dist/` 中的常规构建。运行前会核对 ZIP 名称和 SHA-256。该集成测试需要 Codex 打开，会在独立配置中验证当前本地聊天识别，并临时注册再移除独立的登录启动项。只需检查 EXE 能否启动时，使用构建命令中的 `--smoke-test` 即可。
 
 `test_startup_registration.py` 使用独立配置和独立 Windows 进程，验证自动启动项的启用、重复启用和取消在系统中真正生效；不改当前使用的启动项，也不关闭 Codex。可通过 `--exe <完整路径>` 验证重新构建的便携 EXE。
 

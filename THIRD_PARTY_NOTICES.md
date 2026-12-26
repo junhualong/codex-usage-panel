@@ -11,4 +11,4 @@ Windows 便携包包含 Python 3.12、Tcl/Tk 8.6、pywin32、Pillow 以及 PyIns
 
 `packaging/licenses/Tcl.txt` 来自 Tcl 官方仓库的 `core-8-6-branch/license.terms`，用于补齐 Windows Python 安装中未单独提供的 Tcl 许可证。
 
-上述第三方许可证不替代本项目的代码授权。本项目当前尚未选择开源许可证。
+本项目的原创代码、图标和文档采用 [MIT 许可证](LICENSE)。复制或分发本项目的全部或实质性部分时，请保留版权和许可声明。第三方组件各自的版权和许可条款继续适用，分发便携包时请一并保留本说明和 `licenses` 目录。

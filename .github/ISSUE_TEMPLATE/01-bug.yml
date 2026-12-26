@@ -1,0 +1,77 @@
+name: 报告问题
+description: 反馈启动、跟随、统计、显示或更新异常
+title: "[问题] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **这里的文字和附件会公开。** 请勿上传原始聊天、日志、配置目录、数据库、密钥或整屏截图。
+        先写清操作和现象即可。需要补充数据时，请先阅读[隐私说明](https://github.com/junhualong/codex-usage-panel/blob/main/PRIVACY.md)。
+  - type: input
+    id: version
+    attributes:
+      label: 面板版本及运行方式
+      description: 可在“运行状态与诊断”查看版本。使用源码时请注明分支或提交。
+      placeholder: "例如 v1.0.8，Windows 便携版"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Windows 版本及使用环境
+      description: 若与显示有关，可写缩放比例和显示器数量。若与跟随有关，可写 Codex 版本和窗口数量。
+      placeholder: "例如 Windows 11 x64，125% 缩放，两个显示器"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 遇到问题的位置
+      options:
+        - 启动、更新或自动启动
+        - 窗口识别或聊天跟随
+        - 用量、速度、上下文或压缩次数
+        - 布局、主题、图标或透明度
+        - 托盘、快捷键或窗口唤回
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 从哪一步开始，做了哪些操作，出现频率如何？用“聊天 A”和“聊天 B”代替实际名称。
+      placeholder: |
+        1. 同时打开两个 Codex 主窗口
+        2. 从聊天 A 切换到聊天 B
+        3. 展开面板明细
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+      placeholder: 希望看到什么变化？
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: 实际结果
+      description: 可以说明是否能恢复。数值问题请标明所选范围，可用虚构数字说明。
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 已脱敏的补充信息（可选）
+      description: 仅粘贴“复制脱敏诊断”或“复制脱敏统计”中必要的几行。请再次检查精确时间和数值，勿粘贴普通复制结果或命令行报告。
+      render: text
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 公开前检查
+      options:
+        - label: 我已检查标题、正文及附件，已移除聊天内容、会话标识、本机路径和凭据。
+          required: true

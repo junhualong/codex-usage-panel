@@ -12,23 +12,55 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12.10'
           architecture: 'x64'
           cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-build.txt
       - name: Install build dependencies
         run: python -m pip install -r requirements-build.txt
+      - name: Check dependency consistency
+        run: python -m pip check
       - name: Run logic tests
         run: python -B -X utf8 tools/run_tests.py
-      - name: Build portable archive
-        run: python -B -X utf8 tools/build_windows.py
-      - uses: actions/upload-artifact@v4
+      - name: Build preview and inspect extracted EXE
+        if: github.event_name == 'workflow_dispatch'
+        run: python -B -X utf8 tools/build_windows.py --preview --smoke-test
+      - name: Build matching tag and inspect extracted EXE
+        if: github.event_name == 'push'
+        run: python -B -X utf8 tools/build_windows.py --tag "$env:GITHUB_REF_NAME" --smoke-test
+      - name: Verify the ZIP and SHA-256 pair
+        id: verify
+        run: |
+          $dir = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { 'dist/preview' } else { 'dist' }
+          $archives = @(Get-ChildItem -LiteralPath $dir -File -Filter 'CodexUsagePanel-*-windows-x64.zip')
+          if ($archives.Count -ne 1) { throw "Expected one portable archive in $dir" }
+          $zip = $archives[0]
+          $digest = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksum = (Get-Content -LiteralPath "$dir/SHA256SUMS.txt" -Raw).TrimEnd()
+          if ($checksum -cne "$digest  $($zip.Name)") { throw 'Archive name or SHA-256 mismatch' }
+          "zip=$dir/$($zip.Name)" >> $env:GITHUB_OUTPUT
+          "checksum=$dir/SHA256SUMS.txt" >> $env:GITHUB_OUTPUT
+          "artifact=$($zip.BaseName)" >> $env:GITHUB_OUTPUT
+      - name: Upload verified files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: CodexUsagePanel-windows-x64
+          name: ${{ steps.verify.outputs.artifact }}
           path: |
-            dist/*.zip
-            dist/SHA256SUMS.txt
+            ${{ steps.verify.outputs.zip }}
+            ${{ steps.verify.outputs.checksum }}
+          compression-level: 0
           if-no-files-found: error

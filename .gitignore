@@ -1,5 +1,15 @@
 # Local configuration, session statistics, logs, screenshots and history.
 /config.json
+/diagnostics.json
+/settings.json
+/settings-invalid-*.json
+/settings.tmp
+/status.json
+/autostart-status.json
+/auth.json
+/*.log
+/*.jsonl
+/*.sqlite*
 /.local/
 /dist/
 /build/
